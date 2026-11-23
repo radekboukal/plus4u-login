@@ -337,6 +337,12 @@ class CallbackTests(unittest.TestCase):
             e.close()
             return e.code
 
+    def test_start_does_no_reverse_dns_lookup(self):
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("getfqdn called")):
+            port, _cb, servers = m.start_callback("x" * 32)
+        m.stop_callback(servers)
+        self.assertTrue(all(s.server_name == "localhost" and s.server_port == port for s in servers))
+
     def test_port_cannot_be_taken_over(self):
         targets = [(socket.AF_INET, "127.0.0.1")] + ([(socket.AF_INET6, "::1")] if len(self.servers) == 2 else [])
         for family, host in targets:
@@ -376,7 +382,8 @@ class HttpTests(unittest.TestCase):
                 self.send_response(302)
                 self.send_header("Location", "http://example.com/")
                 self.end_headers()
-        server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        # _LoopbackServer skips HTTPServer's reverse DNS lookup, which takes ~35 s on macOS runners.
+        server = m._LoopbackServer(("127.0.0.1", 0), Redirect)
         threading.Thread(target=server.handle_request, daemon=True).start()
         try:
             with self.assertRaises(urllib.error.HTTPError) as ctx:
