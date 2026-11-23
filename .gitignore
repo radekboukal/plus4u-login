@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+# Portable Windows Python (about 23 MB of binaries). Recreate it as described in
+# README.md, "Recreating the portable Python for Windows", instead of committing it.
+.python/

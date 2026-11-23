@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="680" viewBox="0 0 960 680" role="img" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>plus4u-login architecture</title>
+  <desc>Your application calls plus4u_login.py, which returns a cached token from the OS secret store or signs in through the browser and Plus4U OIDC, then writes the token to stdout.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9" fill="none" stroke="#444" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .box { fill: #f4f4f2; stroke: #6b6b66; stroke-width: 1; }
+      .mod { fill: #e3f3ec; stroke: #1d8a68; stroke-width: 1; }
+      .tool { fill: #f0eefc; stroke: #5b52b6; stroke-width: 1; }
+      .t { font-size: 15px; font-weight: 600; fill: #1f1f1e; }
+      .s { font-size: 12.5px; fill: #4a4a47; }
+      .l { font-size: 13px; fill: #2b2b29; }
+      .arr { stroke: #444; stroke-width: 1.4; fill: none; }
+      .badge { fill: #5b52b6; }
+      .bn { font-size: 12px; font-weight: 700; fill: #ffffff; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="680" fill="#ffffff"/>
+
+  <!-- External: application -->
+  <rect class="box" x="40" y="60" width="200" height="80" rx="8"/>
+  <text class="t" x="140" y="92" text-anchor="middle">Your application</text>
+  <text class="s" x="140" y="114" text-anchor="middle">reads stdout or</text>
+  <text class="s" x="140" y="130" text-anchor="middle">calls get_token()</text>
+
+  <!-- External: OS secret store -->
+  <rect class="box" x="40" y="160" width="200" height="90" rx="8"/>
+  <text class="t" x="140" y="188" text-anchor="middle">OS secret store</text>
+  <text class="s" x="140" y="210" text-anchor="middle">Windows Credential Manager</text>
+  <text class="s" x="140" y="226" text-anchor="middle">macOS Keychain</text>
+  <text class="s" x="140" y="242" text-anchor="middle">Linux Secret Service</text>
+
+  <!-- The tool -->
+  <rect class="tool" x="300" y="30" width="360" height="340" rx="16"/>
+  <text class="t" x="320" y="56">plus4u_login.py</text>
+  <text class="s" x="640" y="56" text-anchor="end">standard library only</text>
+
+  <rect class="mod" x="320" y="76" width="320" height="64" rx="8"/>
+  <text class="t" x="480" y="102" text-anchor="middle">CLI and API</text>
+  <text class="s" x="480" y="124" text-anchor="middle">token · status · logout · get_token()</text>
+
+  <rect class="mod" x="320" y="160" width="320" height="64" rx="8"/>
+  <text class="t" x="480" y="186" text-anchor="middle">Token cache</text>
+  <text class="s" x="480" y="208" text-anchor="middle">per provider + client · valid ≥ 5 min</text>
+
+  <rect class="mod" x="320" y="232" width="320" height="58" rx="8"/>
+  <text class="t" x="480" y="256" text-anchor="middle">OIDC client</text>
+  <text class="s" x="480" y="276" text-anchor="middle">discovery · code exchange</text>
+
+  <rect class="mod" x="320" y="298" width="320" height="58" rx="8"/>
+  <text class="t" x="480" y="322" text-anchor="middle">Loopback callback</text>
+  <text class="s" x="480" y="342" text-anchor="middle">127.0.0.1 + ::1 · state check</text>
+
+  <!-- External: Plus4U OIDC -->
+  <rect class="box" x="720" y="228" width="200" height="66" rx="8"/>
+  <text class="t" x="820" y="256" text-anchor="middle">Plus4U OIDC</text>
+  <text class="s" x="820" y="276" text-anchor="middle">uuidentity.plus4u.net</text>
+
+  <!-- External: browser -->
+  <rect class="box" x="380" y="430" width="200" height="66" rx="8"/>
+  <text class="t" x="480" y="458" text-anchor="middle">Browser</text>
+  <text class="s" x="480" y="478" text-anchor="middle">Plus4U sign-in + MFA</text>
+
+  <!-- 1: app -> CLI -->
+  <line class="arr" x1="242" y1="92" x2="318" y2="92" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="280" cy="78" r="10"/><text class="bn" x="280" y="82" text-anchor="middle">1</text>
+  <!-- 9: CLI -> app -->
+  <line class="arr" x1="318" y1="124" x2="242" y2="124" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="280" cy="140" r="10"/><text class="bn" x="280" y="144" text-anchor="middle">9</text>
+
+  <!-- 2: cache <-> store (read) -->
+  <line class="arr" x1="318" y1="180" x2="242" y2="180" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="280" cy="168" r="10"/><text class="bn" x="280" y="172" text-anchor="middle">2</text>
+  <!-- 8: cache -> store (write) -->
+  <line class="arr" x1="318" y1="208" x2="242" y2="208" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="280" cy="222" r="10"/><text class="bn" x="280" y="226" text-anchor="middle">8</text>
+
+  <!-- 3: discovery, 7: code exchange (OIDC client <-> Plus4U) -->
+  <line class="arr" x1="642" y1="248" x2="718" y2="248" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="680" cy="236" r="10"/><text class="bn" x="680" y="240" text-anchor="middle">3</text>
+  <line class="arr" x1="642" y1="276" x2="718" y2="276" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="680" cy="290" r="10"/><text class="bn" x="680" y="294" text-anchor="middle">7</text>
+
+  <!-- 4: tool opens the browser -->
+  <line class="arr" x1="430" y1="372" x2="430" y2="428" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="412" cy="400" r="10"/><text class="bn" x="412" y="404" text-anchor="middle">4</text>
+  <!-- 6: browser -> callback -->
+  <line class="arr" x1="530" y1="428" x2="530" y2="358" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="548" cy="400" r="10"/><text class="bn" x="548" y="404" text-anchor="middle">6</text>
+  <!-- 5: browser <-> Plus4U -->
+  <path class="arr" d="M582 463 L820 463 L820 296" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="700" cy="449" r="10"/><text class="bn" x="700" y="453" text-anchor="middle">5</text>
+
+  <!-- Legend -->
+  <line x1="40" y1="526" x2="920" y2="526" stroke="#d8d8d4" stroke-width="1"/>
+  <g class="l">
+    <text x="40" y="556"><tspan font-weight="700">1</tspan>  Your application runs <tspan font-family="Consolas, monospace">token</tspan> (or calls get_token()).</text>
+    <text x="40" y="582"><tspan font-weight="700">2</tspan>  A cached token valid ≥ 5 min is returned at once (go to 9).</text>
+    <text x="40" y="608"><tspan font-weight="700">3</tspan>  Discovery: endpoints from .well-known/openid-configuration.</text>
+    <text x="40" y="634"><tspan font-weight="700">4</tspan>  The authorization URL opens in the browser.</text>
+    <text x="40" y="660"><tspan font-weight="700">5</tspan>  You sign in to Plus4U, including MFA.</text>
+    <text x="500" y="556"><tspan font-weight="700">6</tspan>  Plus4U redirects to localhost with code + state.</text>
+    <text x="500" y="582"><tspan font-weight="700">7</tspan>  The code is exchanged for an id_token over HTTPS.</text>
+    <text x="500" y="608"><tspan font-weight="700">8</tspan>  The token is cached in the OS secret store.</text>
+    <text x="500" y="634"><tspan font-weight="700">9</tspan>  The token is written to stdout (pipe only).</text>
+  </g>
+</svg>

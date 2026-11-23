@@ -1,0 +1,78 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows, Credential Manager
+            os: windows-latest
+            python: "3.13"
+            store: windows
+          - name: macOS, Keychain
+            os: macos-latest
+            python: "3.13"
+            store: macos
+          - name: Linux, Secret Service
+            os: ubuntu-latest
+            python: "3.13"
+            store: secret-tool
+          - name: Linux, no secret store, Python 3.8
+            os: ubuntu-22.04
+            python: "3.8"
+            store: none
+    env:
+      # The tests fail (instead of skipping) if a different secret store is found.
+      PLUS4U_TEST_EXPECT_STORE: ${{ matrix.store }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # CI runners have no unlocked login keychain. A throwaway one becomes the default,
+      # so the Keychain API never waits for a password dialog.
+      - name: Prepare a temporary keychain
+        if: matrix.store == 'macos'
+        run: |
+          security create-keychain -p ci-pass ci.keychain
+          security list-keychains -d user -s ci.keychain
+          security default-keychain -d user -s ci.keychain
+          security unlock-keychain -p ci-pass ci.keychain
+          security set-keychain-settings -t 3600 ci.keychain
+
+      - name: Install Secret Service
+        if: matrix.store == 'secret-tool'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring libsecret-tools dbus
+
+      - name: Make sure no secret store is available
+        if: matrix.store == 'none'
+        run: |
+          if command -v secret-tool; then sudo apt-get remove -y libsecret-tools; fi
+
+      # gnome-keyring needs a D-Bus session and an unlocked collection: dbus-run-session
+      # provides the bus, and --unlock creates and unlocks the login keyring from stdin.
+      - name: Run tests with Secret Service
+        if: matrix.store == 'secret-tool'
+        run: |
+          dbus-run-session -- sh -c 'printf ci-pass | gnome-keyring-daemon --unlock --components=secrets >/dev/null && python -I -m unittest discover -s tests -v'
+
+      - name: Run tests
+        if: matrix.store != 'secret-tool'
+        run: python -I -m unittest discover -s tests -v
