@@ -376,7 +376,7 @@ On each OS, the secret store tests run against the real store, not a mock.
 
 | OS | Automated tests | Real sign-in with a Plus4U account |
 |---|---|---|
-| Windows | Pass in CI and locally (Credential Manager) | Not run yet |
+| Windows | Pass in CI and locally (Credential Manager) | Verified: browser sign-in and token returned through a pipe |
 | macOS | Pass in CI (Keychain, temporary keychain) | Not run yet |
 | Linux | Pass in CI: Secret Service via gnome-keyring, and no store on Python 3.8 | Not run yet |
 
