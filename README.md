@@ -7,6 +7,10 @@ library, and it runs on Windows, macOS and Linux.
 To avoid opening the browser on every call, the tool caches the token in the
 operating system's secret store until it is about to expire.
 
+Repository: [radekboukal/plus4u-login](https://github.com/radekboukal/plus4u-login) (private).
+Tests run on Windows, macOS and Linux in
+[GitHub Actions](https://github.com/radekboukal/plus4u-login/actions/workflows/tests.yml).
+
 ![Architecture](docs/architecture.svg)
 
 ## Requirements
@@ -259,6 +263,9 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
      every OS. Only a machine without an IPv6 loopback gets IPv4 alone.
    - On Windows, both sockets are bound with `SO_EXCLUSIVEADDRUSE`, so no other
      process can bind the same port.
+   - Starting the server does no reverse DNS lookup. Python's `HTTPServer` would
+     otherwise call `socket.getfqdn()`, which stalled for 35–70 s on macOS CI
+     runners and would delay the browser on networks with slow reverse DNS.
    - It accepts only `GET /`.
    - It requires exactly one `state` parameter equal to a fresh 128-bit random
      value, compared in constant time.
@@ -343,7 +350,7 @@ python3 -I -m unittest discover -s tests -v
 | Cache | Reuse, provider and client binding, the 5-minute rule, and corrupt or tampered entries. |
 | CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open. |
 | Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
-| Callback server | Port takeover on IPv4 and IPv6, bad state, path and code, an idle preconnect, replay, provider errors. |
+| Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, bad state, path and code, an idle preconnect, replay, provider errors. |
 | HTTP | Redirects refused, connection errors, HTTPS only, error summaries, Plus4U discovery. |
 
 ### Continuous integration
@@ -364,11 +371,14 @@ by hand once per OS: `token` through a pipe, a second call without a browser,
 
 ## Platform status
 
-| OS | Status |
-|---|---|
-| Windows | The test suite passes locally. A full sign-in with a real account has not been run yet. |
-| macOS | Covered by the CI job. Not run yet: it runs once the repository is on GitHub. |
-| Linux | Covered by two CI jobs. Not run yet: they run once the repository is on GitHub. |
+All four CI jobs pass on `main`. The whole suite runs in a few seconds on every OS.
+On each OS, the secret store tests run against the real store, not a mock.
+
+| OS | Automated tests | Real sign-in with a Plus4U account |
+|---|---|---|
+| Windows | Pass in CI and locally (Credential Manager) | Not run yet |
+| macOS | Pass in CI (Keychain, temporary keychain) | Not run yet |
+| Linux | Pass in CI: Secret Service via gnome-keyring, and no store on Python 3.8 | Not run yet |
 
 ## Known limitations
 
