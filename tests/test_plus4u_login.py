@@ -382,7 +382,8 @@ class HttpTests(unittest.TestCase):
                 self.send_response(302)
                 self.send_header("Location", "http://example.com/")
                 self.end_headers()
-        server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        # _LoopbackServer skips HTTPServer's reverse DNS lookup, which takes ~35 s on macOS runners.
+        server = m._LoopbackServer(("127.0.0.1", 0), Redirect)
         threading.Thread(target=server.handle_request, daemon=True).start()
         try:
             with self.assertRaises(urllib.error.HTTPError) as ctx:
