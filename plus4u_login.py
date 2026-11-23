@@ -38,6 +38,7 @@ import os
 import secrets
 import shutil
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -455,7 +456,10 @@ class _LoopbackServer(http.server.ThreadingHTTPServer):
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: nobody else may bind this port
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # HTTPServer.server_bind() would also call socket.getfqdn(), a reverse DNS lookup that
+        # can stall for a minute on some networks (seen on macOS). The name is never used here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
 
 
 class _LoopbackServer6(_LoopbackServer):

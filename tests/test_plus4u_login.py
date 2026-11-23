@@ -337,6 +337,12 @@ class CallbackTests(unittest.TestCase):
             e.close()
             return e.code
 
+    def test_start_does_no_reverse_dns_lookup(self):
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("getfqdn called")):
+            port, _cb, servers = m.start_callback("x" * 32)
+        m.stop_callback(servers)
+        self.assertTrue(all(s.server_name == "localhost" and s.server_port == port for s in servers))
+
     def test_port_cannot_be_taken_over(self):
         targets = [(socket.AF_INET, "127.0.0.1")] + ([(socket.AF_INET6, "::1")] if len(self.servers) == 2 else [])
         for family, host in targets:
