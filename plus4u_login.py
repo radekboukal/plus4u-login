@@ -27,6 +27,8 @@ Commands:
 """
 from __future__ import annotations
 
+__version__ = "1.0.0"
+
 import argparse
 import base64
 import errno
@@ -747,6 +749,7 @@ def _positive_int(value: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Standalone interactive Plus4U login (stdlib only).")
+    parser.add_argument("--version", action="version", version=f"plus4u-login {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     p_token = sub.add_parser("token", help="write a valid token to stdout (pipe only); signs in if needed")
     p_token.add_argument("--force", action="store_true", help="sign in even if a valid token is cached")

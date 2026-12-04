@@ -99,6 +99,7 @@ Authorization: Bearer <token>
 python -I plus4u_login.py token [--force] [--no-cache] [--no-browser] [--timeout SECONDS]
 python -I plus4u_login.py status
 python -I plus4u_login.py logout
+python -I plus4u_login.py --version
 ```
 
 `-I` runs Python in isolated mode. It ignores `PYTHON*` environment variables
@@ -113,6 +114,7 @@ and does not import modules from the current directory.
 | `--timeout SECONDS` | How long to wait for the sign-in (default 300, must be positive). |
 | `status` | Prints JSON with `authenticated`, `uuIdentity`, `expiresAt` and `store`. It never prints the token. |
 | `logout` | Removes the cached token. It does not end your Plus4U session in the browser. |
+| `--version` | Prints `plus4u-login <version>` to stdout. From Python, read `plus4u_login.__version__`. |
 
 | Exit code | Meaning |
 |---|---|

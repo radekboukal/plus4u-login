@@ -323,6 +323,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn(b"must be a pipe", p.stderr)
 
+    def test_version_option_prints_the_version(self):
+        self.assertRegex(m.__version__, r"^\d+\.\d+\.\d+$")
+        p = drive("plain", "--version")
+        self.assertEqual((p.returncode, p.stdout.decode().strip()), (0, f"plus4u-login {m.__version__}"))
+
     def test_timeout_must_be_positive(self):
         p = drive("plain", "token", "--timeout", "0")
         self.assertEqual(p.returncode, 2)
