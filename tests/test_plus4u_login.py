@@ -11,7 +11,10 @@ Environment:
     PLUS4U_TEST_SKIP_NETWORK  set to skip the one test that contacts uuidentity.plus4u.net
 """
 import base64
+import errno
+import hashlib
 import http.server
+import io
 import json
 import os
 import socket
@@ -22,6 +25,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -38,10 +42,10 @@ STORE_KIND = {m.WindowsStore: "windows", m.MacKeychainStore: "macos", m.SecretTo
     type(STORE), "none")
 
 
-def jwt(exp: int, pad: int = 0) -> str:
+def jwt(exp: int, pad: int = 0, identity: str = "1-2345-1") -> str:
     def enc(d):
         return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
-    return enc({"alg": "none"}) + "." + enc({"uuidentity": "1-2345-1", "exp": exp, "pad": "x" * pad}) + ".sig"
+    return enc({"alg": "none"}) + "." + enc({"uuidentity": identity, "exp": exp, "pad": "x" * pad}) + ".sig"
 
 
 def drive(mode, *args, stdout=subprocess.PIPE):
@@ -80,6 +84,38 @@ class PlatformTests(unittest.TestCase):
     @unittest.skipIf(sys.platform.startswith("linux"), "Windows and macOS")
     def test_desktop_platforms_open_browser(self):
         self.assertTrue(m._has_gui())
+
+    def test_browser_opens_in_a_process_without_standard_streams(self):
+        # pythonw.exe, a Windows service or a GUI application: sys.stdout and sys.stderr are None
+        # and descriptors 1 and 2 do not exist.
+        code = (
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import plus4u_login as m\n"
+            "opened = []\n"
+            "m.webbrowser.open = opened.append\n"
+            "sys.stdout = sys.stderr = None\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
+            "try:\n"
+            "    m._open_browser_quietly('https://example.invalid/')\n"
+            "except BaseException:\n"
+            "    os._exit(3)\n"
+            "os._exit(0 if opened == ['https://example.invalid/'] else 4)\n")
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, ROOT],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(p.returncode, 0)
+
+
+class TokenHelperTests(unittest.TestCase):
+    def test_deeply_nested_json_counts_as_no_value(self):
+        self.assertIsNone(m._json_dict("[" * 200000))
+
+    def test_malformed_jwt_is_rejected(self):
+        payload = base64.urlsafe_b64encode(b"[1]").decode()
+        for token in ("only.two", "a.!.c", f"a.{payload}.c", "a.éééé.c"):
+            with self.subTest(token=token), self.assertRaises(m.LoginError):
+                m.jwt_claims(token)
 
 
 @needs_store
@@ -123,6 +159,23 @@ class WindowsStoreTests(unittest.TestCase):
         self.assertEqual(windows_entries(), 1)
         STORE.delete()
         self.assertEqual(windows_entries(), 0)
+
+    def test_delete_removes_chunks_when_the_index_is_lost(self):
+        STORE.write(json.dumps({"token": "b" * 4000}))
+        STORE._write(STORE._target(), "garbage")
+        STORE.delete()
+        self.assertEqual(windows_entries(), 0)
+
+    def test_overwrite_removes_chunks_when_the_index_is_lost(self):
+        STORE.write(json.dumps({"token": "b" * 4000}))
+        STORE._write(STORE._target(), "garbage")
+        STORE.write('{"a":2}')
+        self.assertEqual(windows_entries(), 1)
+
+    def test_large_value_outside_the_basic_plane_roundtrips(self):
+        value = "\U0001F600" * 2000  # two UTF-16 units per character
+        STORE.write(value)
+        self.assertEqual(STORE.read(), value)
 
     def test_tampered_chunk_index_is_ignored_quickly(self):
         STORE._write(STORE._target(), json.dumps({"chunks": 10 ** 9}))
@@ -212,10 +265,21 @@ class GetTokenTests(unittest.TestCase):
         self.assertEqual(self.calls, 3)
 
     def test_signs_in_without_store(self):
-        with mock.patch.object(m, "open_store", return_value=None):
+        with mock.patch.object(m, "open_store", return_value=None), mock.patch.object(m, "eprint"):
             m.get_token()
             m.get_token()
         self.assertEqual(self.calls, 2)
+
+    def test_secret_tool_is_suggested_only_where_it_is_the_store(self):
+        for uses_secret_tool in (True, False):
+            with self.subTest(uses_secret_tool=uses_secret_tool), \
+                    mock.patch.object(m, "open_store", return_value=None), \
+                    mock.patch.object(m, "_uses_secret_tool", return_value=uses_secret_tool), \
+                    mock.patch.object(m, "eprint") as eprint:
+                m.get_token()
+                text = " ".join(str(a) for call in eprint.call_args_list for a in call.args)
+                self.assertIn("no OS secret store found", text)
+                self.assertEqual("secret-tool" in text, uses_secret_tool)
 
 
 class CliTests(unittest.TestCase):
@@ -249,7 +313,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(b"JUNK", p.stdout)
         self.assertNotIn(b"JUNK", p.stderr)
         self.assertEqual(p.stdout.count(b"."), 2)
-        self.assertLess(elapsed, 5, "a lingering browser kept the pipes open")
+        self.assertLess(elapsed, 15, "a lingering browser kept the pipes open")
 
     def test_token_refuses_a_file(self):
         with tempfile.TemporaryFile() as f:
@@ -371,6 +435,182 @@ class CallbackTests(unittest.TestCase):
         self.get(f"?state={self.STATE}&error=access_denied&error_description=User%20cancelled%0A")
         self.assertEqual(self.cb.error, "Sign-in failed: access_denied User cancelled")
 
+    def test_reply_does_not_name_the_python_version(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"GET /?state=bad HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            head = s.recv(4096).split(b"\r\n\r\n")[0]
+        self.assertIn(b"400", head.split(b"\r\n")[0])
+        self.assertNotIn(b"Python", head)
+        self.assertNotIn(b"BaseHTTP", head)
+
+    def test_result_survives_a_browser_that_hangs_up_before_the_reply(self):
+        with mock.patch.object(m._CallbackHandler, "_reply", side_effect=ConnectionResetError("gone")), \
+                mock.patch.object(m._LoopbackServer, "handle_error"):  # keeps the traceback off stderr
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(f"GET /?state={self.STATE}&code=thecode HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                s.recv(1)  # returns once the server has dropped the connection
+            self.assertTrue(self.cb.done.wait(5), "the sign-in would wait until its timeout")
+        self.assertEqual(self.cb.code, "thecode")
+
+    def test_another_port_is_used_when_the_ipv6_side_is_taken(self):
+        real, attempts = m._LoopbackServer6, []
+
+        def taken_once(address, handler):
+            attempts.append(address[1])
+            if len(attempts) == 1:
+                raise OSError(errno.EADDRINUSE, "address in use")
+            return real(address, handler)
+        with mock.patch.object(m, "_LoopbackServer6", side_effect=taken_once):
+            port, _cb, servers = m.start_callback("x" * 32)
+        self.addCleanup(m.stop_callback, servers)
+        self.assertEqual((len(attempts), port), (2, attempts[1]))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", attempts[0]))  # the first port was released
+
+    def test_ipv4_alone_without_an_ipv6_loopback(self):
+        with mock.patch.object(m, "_LoopbackServer6", side_effect=OSError(errno.EAFNOSUPPORT, "no IPv6")):
+            _port, _cb, servers = m.start_callback("x" * 32)
+        self.addCleanup(m.stop_callback, servers)
+        self.assertEqual(len(servers), 1)
+
+
+class BrowserLoginTests(unittest.TestCase):
+    """The whole sign-in with the provider and the browser faked. The callback is a real HTTP
+    request to the real loopback server."""
+
+    def setUp(self):
+        self.meta = {"issuer": m.OIDC_URI,
+                     "authorization_endpoint": "https://idp.example/auth",
+                     "token_endpoint": "https://idp.example/token",
+                     "code_challenge_methods_supported": ["plain", "S256"]}
+        self.exp = int(time.time()) + 3600
+        self.token_response = {"id_token": jwt(self.exp), "expires_in": 7200}
+        self.callback = {"code": "the-code"}  # what the browser brings back; None: the user never finishes
+        self.auth_endpoint = self.auth = self.token_request = None
+        self.messages = []
+        for name, fake in (("http_json", self.fake_http), ("_open_browser_quietly", self.fake_browser),
+                           ("eprint", lambda *args: self.messages.append(" ".join(map(str, args))))):
+            patcher = mock.patch.object(m, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_http(self, url, body=None):
+        if body is None:
+            return self.meta
+        self.token_request = (url, body)
+        return self.token_response
+
+    def fake_browser(self, url):
+        parts = urllib.parse.urlsplit(url)
+        self.auth_endpoint = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        self.auth = dict(urllib.parse.parse_qsl(parts.query))
+        if self.callback is None:
+            return
+        port = urllib.parse.urlsplit(self.auth["redirect_uri"]).port
+        query = urllib.parse.urlencode(dict(self.callback, state=self.auth["state"]))
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/?{query}", timeout=5).close()
+        except urllib.error.HTTPError as e:
+            e.close()
+
+    def test_authorization_request(self):
+        m.browser_login()
+        self.assertEqual(self.auth_endpoint, "https://idp.example/auth")
+        self.assertEqual((self.auth["client_id"], self.auth["response_type"], self.auth["scope"]),
+                         (m.OIDC_CLIENT_ID, "code", m.OIDC_SCOPE))
+        self.assertRegex(self.auth["redirect_uri"], r"^http://localhost:\d+$")
+        self.assertRegex(self.auth["state"], r"^[0-9a-f]{32}$")
+
+    def test_code_is_exchanged_for_the_token(self):
+        result = m.browser_login()
+        url, body = self.token_request
+        self.assertEqual(url, "https://idp.example/token")
+        self.assertEqual((body["grant_type"], body["code"], body["redirect_uri"], body["client_id"]),
+                         ("authorization_code", "the-code", self.auth["redirect_uri"], m.OIDC_CLIENT_ID))
+        self.assertEqual(result["token"], self.token_response["id_token"])
+
+    def test_pkce_s256_is_used_when_the_provider_supports_it(self):
+        m.browser_login()
+        verifier = self.token_request[1]["code_verifier"]
+        self.assertRegex(verifier, r"^[A-Za-z0-9._~-]{43,128}$")
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        self.assertEqual((self.auth["code_challenge_method"], self.auth["code_challenge"]), ("S256", challenge))
+
+    def test_each_sign_in_uses_a_fresh_verifier(self):
+        m.browser_login()
+        first = self.token_request[1]["code_verifier"]
+        m.browser_login()
+        self.assertNotEqual(self.token_request[1]["code_verifier"], first)
+
+    def test_no_pkce_when_the_provider_does_not_offer_s256(self):
+        for methods in (None, ["plain"], "S256-only-as-text"):
+            with self.subTest(methods=methods):
+                self.meta["code_challenge_methods_supported"] = methods
+                m.browser_login()
+                self.assertNotIn("code_challenge", self.auth)
+                self.assertNotIn("code_challenge_method", self.auth)
+                self.assertNotIn("code_verifier", self.token_request[1])
+
+    def test_expiry_is_the_earlier_of_exp_and_expires_in(self):
+        self.assertEqual(m.browser_login()["expiresAt"], datetime.fromtimestamp(self.exp, timezone.utc))
+        self.token_response["expires_in"] = 60
+        seconds = (m.browser_login()["expiresAt"] - datetime.now(timezone.utc)).total_seconds()
+        self.assertTrue(50 < seconds <= 60, seconds)
+
+    def test_messages_name_the_identity_but_never_hold_the_token(self):
+        token = m.browser_login()["token"]
+        self.assertTrue(any("1-2345-1" in line for line in self.messages))
+        self.assertFalse(any(token in line for line in self.messages))
+
+    def test_identity_is_printed_without_control_characters(self):
+        self.token_response = {"id_token": jwt(self.exp, identity="1-2345-1\x1b[31m\nError: fake")}
+        m.browser_login()
+        line = next(line for line in self.messages if "Signed in as" in line)
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("\n", line)
+
+    def test_metadata_of_another_issuer_is_refused_before_the_browser_opens(self):
+        for issuer in ("https://other.example/oidc", None, 42):
+            with self.subTest(issuer=issuer):
+                self.meta["issuer"] = issuer
+                with self.assertRaisesRegex(m.LoginError, "issuer"):
+                    m.browser_login()
+                self.assertIsNone(self.auth)
+
+    def test_issuer_may_end_with_a_slash(self):
+        self.meta["issuer"] = m.OIDC_URI + "/"
+        m.browser_login()
+
+    def test_provider_error_stops_the_sign_in(self):
+        self.callback = {"error": "access_denied"}
+        with self.assertRaisesRegex(m.LoginError, "Sign-in failed: access_denied"):
+            m.browser_login()
+        self.assertIsNone(self.token_request)
+
+    def test_unfinished_sign_in_times_out(self):
+        self.callback = None
+        with self.assertRaisesRegex(m.LoginError, "timed out"):
+            m.browser_login(timeout_s=0.2)
+        port = urllib.parse.urlsplit(self.auth["redirect_uri"]).port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))  # the callback server is gone: its port is free again
+
+    def test_unusable_token_responses_are_rejected(self):
+        for response, message in (({}, "no token"),
+                                  ({"id_token": "opaque-token"}, "not a valid JWT"),
+                                  ({"id_token": jwt(int(time.time()) - 10)}, "expired"),
+                                  ({"id_token": jwt(self.exp), "expires_in": float("inf")}, "invalid expiry")):
+            with self.subTest(message=message):
+                self.token_response = response
+                with self.assertRaisesRegex(m.LoginError, message):
+                    m.browser_login()
+
+    def test_metadata_without_https_endpoints_is_refused_before_the_browser_opens(self):
+        self.meta["token_endpoint"] = "http://idp.example/token"
+        with self.assertRaisesRegex(m.LoginError, "HTTPS token_endpoint"):
+            m.browser_login()
+        self.assertIsNone(self.auth)
+
 
 class HttpTests(unittest.TestCase):
     def test_redirects_are_not_followed(self):
@@ -396,6 +636,14 @@ class HttpTests(unittest.TestCase):
     def test_connection_error_becomes_login_error(self):
         with self.assertRaisesRegex(m.LoginError, "Cannot reach"):
             m.http_json("https://127.0.0.1:1/x")
+
+    def test_http_error_becomes_login_error_with_codes_only(self):
+        body = json.dumps({"error": "invalid_grant", "error_description": "code=SECRET"}).encode()
+        error = urllib.error.HTTPError("https://idp.example/token", 400, "Bad Request", {}, io.BytesIO(body))
+        with mock.patch.object(m._OPENER, "open", side_effect=error):
+            with self.assertRaises(m.LoginError) as ctx:
+                m.http_json("https://idp.example/token", {"code": "SECRET"})
+        self.assertEqual(str(ctx.exception), "HTTP 400 from idp.example (invalid_grant)")
 
     def test_non_https_endpoint_refused(self):
         with self.assertRaises(m.LoginError):

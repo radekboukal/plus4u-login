@@ -22,7 +22,7 @@ mode = sys.argv[1]
 
 def fake_browser(_url):
     subprocess.Popen([sys.executable, "-c", "import sys; print('JUNK OUT'); sys.stderr.write('JUNK ERR')"]).wait()
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"])  # a browser that stays open
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])  # a browser that stays open
 
 
 def fake_login(open_browser=True, timeout_s=300):
