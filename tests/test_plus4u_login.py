@@ -488,7 +488,9 @@ class BrowserLoginTests(unittest.TestCase):
         self.callback = {"code": "the-code"}  # what the browser brings back; None: the user never finishes
         self.auth_endpoint = self.auth = self.token_request = None
         self.messages = []
+        # _has_gui: on a headless Linux machine the tool would not open the (fake) browser at all.
         for name, fake in (("http_json", self.fake_http), ("_open_browser_quietly", self.fake_browser),
+                           ("_has_gui", lambda: True),
                            ("eprint", lambda *args: self.messages.append(" ".join(map(str, args))))):
             patcher = mock.patch.object(m, name, side_effect=fake)
             patcher.start()
