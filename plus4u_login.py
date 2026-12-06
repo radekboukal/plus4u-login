@@ -27,7 +27,7 @@ Commands:
 """
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import argparse
 import base64
@@ -657,6 +657,14 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
     if not isinstance(token, str) or not token:
         raise LoginError("Authentication failed - no token in the token response")
     claims = jwt_claims(token)
+    if response.get("id_token"):
+        # An id_token must name its issuer and the client it was issued for (OpenID Connect
+        # Core 3.1.3.7). An access_token used as a fallback carries no such guarantee.
+        iss, aud = claims.get("iss"), claims.get("aud")
+        if not isinstance(iss, str) or iss.rstrip("/") != OIDC_URI:
+            raise LoginError("The token was issued by another issuer than PLUS4U_OIDC_URI")
+        if aud != OIDC_CLIENT_ID and not (isinstance(aud, list) and OIDC_CLIENT_ID in aud):
+            raise LoginError("The token was issued for another client than PLUS4U_OIDC_CLIENT_ID")
     now = datetime.now(timezone.utc)
     try:
         # The earliest of the known expiries: expires_in may describe the access token, not the id_token.

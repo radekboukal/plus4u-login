@@ -155,6 +155,7 @@ you change either one, the old cached token is ignored and the tool signs in aga
 | `Cannot reach uuidentity.plus4u.net` / certificate errors | Network, proxy or certificate problem. On macOS with python.org Python, run *Install Certificates.command*. |
 | `Warning: no OS secret store found` | The token is not cached. On Linux, `secret-tool` is missing: install it, or accept a sign-in on every call. On Windows and macOS, the warning below says why. |
 | `OIDC metadata names another issuer than PLUS4U_OIDC_URI` | The provider's discovery document describes a different issuer. Set `PLUS4U_OIDC_URI` to the provider's exact issuer URI. |
+| `The token was issued by another issuer ...` / `... for another client ...` | The `iss` or `aud` claim of the returned `id_token` does not match `PLUS4U_OIDC_URI` or `PLUS4U_OIDC_CLIENT_ID`. Check both settings. |
 | `Warning: the OS secret store is not usable` | Windows or macOS could not load the secret store API. The tool continues without a cache. |
 | `Warning: cannot read the token cache` | The secret store refused the read, for example a locked keyring or no D-Bus session on Linux. The tool signs in instead. |
 | `Warning: the token was not cached` | The secret store refused the write. The token is still returned. |
@@ -301,6 +302,9 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - It decodes the JWT payload to read `uuidentity` and `exp`. The signature is
      not verified, because the token comes straight from the provider's token
      endpoint over HTTPS.
+   - An `id_token` must name `PLUS4U_OIDC_URI` in its `iss` claim and the client
+     ID in its `aud` claim, or the sign-in fails. An `access_token` used as the
+     fallback is not checked this way.
    - The expiry is the earlier of `expires_in` and the JWT `exp` claim. If
      neither is present, it defaults to 1 hour.
    - If the provider returns an error, only its error codes are printed, never
@@ -367,7 +371,7 @@ python3 -I -m unittest discover -s tests -v
 |---|---|
 | Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index, a lost index, a corrupt entry and characters that take two UTF-16 units. |
 | Cache | Reuse, provider and client binding, the 5-minute rule, and corrupt, tampered or deeply nested entries. |
-| Sign-in | The authorization request, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, control characters in the identity. |
+| Sign-in | The authorization request, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
 | CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr. |
 | Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
 | Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, another port when `::1` is taken, IPv4 alone, bad state, path and code, an idle preconnect, replay, provider errors, a browser that hangs up before the reply, no Python version in the reply. |

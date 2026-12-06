@@ -42,10 +42,14 @@ STORE_KIND = {m.WindowsStore: "windows", m.MacKeychainStore: "macos", m.SecretTo
     type(STORE), "none")
 
 
-def jwt(exp: int, pad: int = 0, identity: str = "1-2345-1") -> str:
+def jwt(exp: int, pad: int = 0, identity: str = "1-2345-1", **claims) -> str:
+    """A token shaped like a Plus4U id_token. A claim passed as None is left out."""
     def enc(d):
         return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
-    return enc({"alg": "none"}) + "." + enc({"uuidentity": identity, "exp": exp, "pad": "x" * pad}) + ".sig"
+    payload = {"uuidentity": identity, "exp": exp, "pad": "x" * pad, "iss": m.OIDC_URI,
+               "aud": [m.OIDC_CLIENT_ID, "https://", "http://localhost"]}
+    payload.update(claims)
+    return enc({"alg": "none"}) + "." + enc({k: v for k, v in payload.items() if v is not None}) + ".sig"
 
 
 def drive(mode, *args, stdout=subprocess.PIPE):
@@ -568,6 +572,31 @@ class BrowserLoginTests(unittest.TestCase):
         token = m.browser_login()["token"]
         self.assertTrue(any("1-2345-1" in line for line in self.messages))
         self.assertFalse(any(token in line for line in self.messages))
+
+    def test_id_token_of_another_issuer_is_rejected(self):
+        for iss in ("https://other.example/oidc", None, 42):
+            with self.subTest(iss=iss):
+                self.token_response = {"id_token": jwt(self.exp, iss=iss)}
+                with self.assertRaisesRegex(m.LoginError, "another issuer"):
+                    m.browser_login()
+
+    def test_id_token_for_another_client_is_rejected(self):
+        for aud in ("other-client", ["other-client", "https://"], None, 42):
+            with self.subTest(aud=aud):
+                self.token_response = {"id_token": jwt(self.exp, aud=aud)}
+                with self.assertRaisesRegex(m.LoginError, "another client"):
+                    m.browser_login()
+
+    def test_id_token_issuer_and_audience_forms_are_accepted(self):
+        for claims in ({"aud": m.OIDC_CLIENT_ID}, {"iss": m.OIDC_URI + "/"}):
+            with self.subTest(claims=claims):
+                self.token_response = {"id_token": jwt(self.exp, **claims)}
+                m.browser_login()
+
+    def test_access_token_fallback_is_not_checked_for_issuer_and_audience(self):
+        # Only an id_token is required by OpenID Connect to carry iss and aud.
+        self.token_response = {"access_token": jwt(self.exp, iss=None, aud=None)}
+        m.browser_login()
 
     def test_identity_is_printed_without_control_characters(self):
         self.token_response = {"id_token": jwt(self.exp, identity="1-2345-1\x1b[31m\nError: fake")}
