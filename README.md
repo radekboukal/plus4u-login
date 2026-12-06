@@ -42,7 +42,7 @@ application reads the token.
 PowerShell (Windows):
 
 ```powershell
-$token = & C:\work\GIT\AI\plus4u-login\.python\python.exe -I C:\work\GIT\AI\plus4u-login\plus4u_login.py token
+$token = & C:\path\to\plus4u-login\.python\python.exe -I C:\path\to\plus4u-login\plus4u_login.py token
 ```
 
 bash or zsh (macOS, Linux):
@@ -81,6 +81,8 @@ get_token(force=False, use_cache=True, open_browser=True, timeout_s=300) -> str
 - When it has to sign in, it opens the browser, writes messages to stderr and
   blocks for up to `timeout_s` seconds. Keep that in mind for GUI applications
   and services.
+- It also works in a process without stdout and stderr, such as `pythonw.exe`
+  or a service. The messages are then lost, including the sign-in URL.
 - It returns only the token. For the identity and the expiry, run `status`.
 
 ### Using the token
@@ -97,6 +99,7 @@ Authorization: Bearer <token>
 python -I plus4u_login.py token [--force] [--no-cache] [--no-browser] [--timeout SECONDS]
 python -I plus4u_login.py status
 python -I plus4u_login.py logout
+python -I plus4u_login.py --version
 ```
 
 `-I` runs Python in isolated mode. It ignores `PYTHON*` environment variables
@@ -111,6 +114,7 @@ and does not import modules from the current directory.
 | `--timeout SECONDS` | How long to wait for the sign-in (default 300, must be positive). |
 | `status` | Prints JSON with `authenticated`, `uuIdentity`, `expiresAt` and `store`. It never prints the token. |
 | `logout` | Removes the cached token. It does not end your Plus4U session in the browser. |
+| `--version` | Prints `plus4u-login <version>` to stdout. From Python, read `plus4u_login.__version__`. |
 
 | Exit code | Meaning |
 |---|---|
@@ -149,7 +153,8 @@ you change either one, the old cached token is ignored and the tool signs in aga
 | `Sign-in failed: ...` | The provider rejected the sign-in, or you cancelled it. The reason follows. |
 | `HTTP 3xx from ...` | The provider answered with a redirect, which the tool refuses on purpose. Check `PLUS4U_OIDC_URI`. |
 | `Cannot reach uuidentity.plus4u.net` / certificate errors | Network, proxy or certificate problem. On macOS with python.org Python, run *Install Certificates.command*. |
-| `Warning: no OS secret store found` | Linux without `secret-tool`. Install it, or accept a sign-in on every call. |
+| `Warning: no OS secret store found` | The token is not cached. On Linux, `secret-tool` is missing: install it, or accept a sign-in on every call. On Windows and macOS, the warning below says why. |
+| `OIDC metadata names another issuer than PLUS4U_OIDC_URI` | The provider's discovery document describes a different issuer. Set `PLUS4U_OIDC_URI` to the provider's exact issuer URI. |
 | `Warning: the OS secret store is not usable` | Windows or macOS could not load the secret store API. The tool continues without a cache. |
 | `Warning: cannot read the token cache` | The secret store refused the read, for example a locked keyring or no D-Bus session on Linux. The tool signs in instead. |
 | `Warning: the token was not cached` | The secret store refused the write. The token is still returned. |
@@ -165,6 +170,9 @@ you change either one, the old cached token is ignored and the tool signs in aga
   can neither write into the token nor keep your application's pipes open.
 - The callback listens only on loopback (IPv4 and IPv6, exclusive bind on
   Windows), with exact `state` matching, one-time use and no request logging.
+- The sign-in uses PKCE with S256 whenever the provider advertises it, as Plus4U
+  does. An authorization code is then useless to anyone who intercepts it,
+  because only this process holds the matching verifier.
 - It talks to the identity provider over HTTPS only, with the system's
   certificate store, and does not follow redirects.
 - A corrupt or tampered cache entry counts as "no cached token" instead of
@@ -175,9 +183,10 @@ you change either one, the old cached token is ignored and the tool signs in aga
 
 - **Broad audience.** The devkit scope makes the token acceptable to essentially
   any uuApp. Treat it like a password for its lifetime (about an hour).
-- **Shared public client and no PKCE.** The flow relies on `state` plus the
-  loopback redirect. PKCE could be added only if the provider advertises
-  `code_challenge_methods_supported`.
+- **Shared public client.** The client ID and secret are public, so they do not
+  prove which program is signing in. With a provider that does not list `S256`
+  in `code_challenge_methods_supported`, the tool signs in without PKCE and
+  relies on `state` plus the loopback redirect.
 - **The secret store isolates users, not applications.** Other processes running
   as you can read the cached token: without a prompt on Windows and Linux; on
   macOS the keychain may ask first. Use `--no-cache` if that matters more than
@@ -196,7 +205,7 @@ flowchart TB
     subgraph tool["plus4u_login.py (stdlib only)"]
         api["CLI and API<br/>token · status · logout · get_token()"]
         cache["Token cache<br/>per provider + client · valid ≥ 5 min"]
-        oidc["OIDC client<br/>discovery · code exchange"]
+        oidc["OIDC client<br/>discovery · PKCE · code exchange"]
         cb["Loopback callback<br/>127.0.0.1 + ::1 · state check"]
     end
 
@@ -235,12 +244,12 @@ sequenceDiagram
     else no usable token (or --force)
         T->>P: GET .well-known/openid-configuration
         T->>T: start callback on 127.0.0.1 and ::1, port PORT
-        T->>B: open authorization URL (client_id, redirect_uri, state)
+        T->>B: open authorization URL (client_id, redirect_uri, state, code_challenge)
         B->>P: user signs in (+ MFA)
         P-->>B: redirect to http://localhost:PORT with code + state
         B->>T: callback with code + state
         T-->>B: "Login successful" page
-        T->>P: POST token endpoint (code, client credentials)
+        T->>P: POST token endpoint (code, code_verifier, client credentials)
         P-->>T: id_token (or access_token), expires_in
         T->>S: store token, expiresAt, provider, client
     end
@@ -254,8 +263,9 @@ sequenceDiagram
 This is the standard OpenID Connect authorization code flow with a loopback redirect.
 
 1. **Discovery.** The tool loads `<PLUS4U_OIDC_URI>/.well-known/openid-configuration`
-   to find the provider's authorization and token endpoints. It requires both
-   endpoints to use HTTPS and does not follow 3xx redirects on any request.
+   to find the provider's authorization and token endpoints. It requires the
+   document's `issuer` to equal `PLUS4U_OIDC_URI` and both endpoints to use
+   HTTPS, and it does not follow 3xx redirects on any request.
 2. **Callback server.** It starts a tiny HTTP server on a random free port, on both
    `127.0.0.1` and `::1`. The redirect URI is `http://localhost:<port>`, and a
    browser may resolve `localhost` to either address.
@@ -270,18 +280,24 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - It requires exactly one `state` parameter equal to a fresh 128-bit random
      value, compared in constant time.
    - It requires exactly one non-empty `code`. Only the first valid callback counts.
+   - It records the result before it answers the browser, so a browser that
+     drops the connection early does not lose the sign-in.
    - It never logs a request, because the request line contains the authorization code.
    - It handles each connection in its own thread with a 10 s timeout, so an
      idle browser preconnect cannot block the real callback.
    - If the provider redirects back with `error`, `error_description` or
      `uuAppErrorMap`, the tool reports that reason and stops.
 3. **Browser.** It prints the authorization URL to stderr and opens it in the
-   default browser, with the browser's stdout and stderr on the null device. On
+   default browser, with the browser's stdout and stderr on the null device. If
+   the provider lists `S256` in `code_challenge_methods_supported`, the URL
+   carries a PKCE `code_challenge`: the SHA-256 hash of a fresh random
+   `code_verifier` that never leaves this process until the token exchange. On
    Linux without `DISPLAY` or `WAYLAND_DISPLAY`, for example over SSH, it does not
    open a browser, and you open the printed URL yourself. You sign in on the
    Plus4U page, including any second factor. The tool never sees your password.
-4. **Token exchange.** It posts the code to the token endpoint and uses
-   `id_token`, or `access_token` if there is no `id_token`.
+4. **Token exchange.** It posts the code, with the PKCE `code_verifier` when one
+   was used, to the token endpoint and uses `id_token`, or `access_token` if
+   there is no `id_token`.
    - It decodes the JWT payload to read `uuidentity` and `exp`. The signature is
      not verified, because the token comes straight from the provider's token
      endpoint over HTTPS.
@@ -311,7 +327,8 @@ Otherwise the tool signs in again and overwrites it.
 | Linux without `secret-tool` | none | No cache, with a warning on stderr. Every call signs in. |
 
 To remove the cached token, run `python -I plus4u_login.py logout`. On Windows,
-it also removes the chunk entries. To inspect the cache by hand:
+it also removes every chunk entry, even when the main entry is damaged or
+missing. To inspect the cache by hand:
 
 - **Windows:** `cmdkey /list | findstr plus4u-login`, or *Control Panel →
   Credential Manager → Windows Credentials*.
@@ -320,9 +337,11 @@ it also removes the chunk entries. To inspect the cache by hand:
 
 ## Tests
 
-The suite needs no Plus4U account: the browser sign-in is mocked, and everything
-else is real.
+The suite needs no Plus4U account: the browser and the identity provider are
+faked, and everything else is real.
 
+- The sign-in tests run the whole flow. A fake browser sends a real HTTP request
+  to the real callback server, and only the calls to the provider are replaced.
 - The OS secret store is used under a unique test service name
   (`plus4u-login-test-<pid>`) and cleaned up afterwards.
 - The CLI runs as a real child process with a real pipe.
@@ -342,28 +361,33 @@ python3 -I -m unittest discover -s tests -v
 | Environment variable | Effect |
 |---|---|
 | `PLUS4U_TEST_EXPECT_STORE` | `windows`, `macos`, `secret-tool` or `none`. The suite fails, instead of skipping, if a different secret store is found. CI sets it. |
-| `PLUS4U_TEST_SKIP_NETWORK` | Skips the test that contacts `uuidentity.plus4u.net`. |
+| `PLUS4U_TEST_SKIP_NETWORK` | Skips the test that contacts `uuidentity.plus4u.net`. CI sets it in every job but one. |
 
 | Area | What is tested |
 |---|---|
-| Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index and a corrupt entry. |
-| Cache | Reuse, provider and client binding, the 5-minute rule, and corrupt or tampered entries. |
-| CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open. |
+| Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index, a lost index, a corrupt entry and characters that take two UTF-16 units. |
+| Cache | Reuse, provider and client binding, the 5-minute rule, and corrupt, tampered or deeply nested entries. |
+| Sign-in | The authorization request, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, control characters in the identity. |
+| CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr. |
 | Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
-| Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, bad state, path and code, an idle preconnect, replay, provider errors. |
-| HTTP | Redirects refused, connection errors, HTTPS only, error summaries, Plus4U discovery. |
+| Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, another port when `::1` is taken, IPv4 alone, bad state, path and code, an idle preconnect, replay, provider errors, a browser that hangs up before the reply, no Python version in the reply. |
+| HTTP | Redirects refused, connection errors, HTTP errors, HTTPS only, error summaries, Plus4U discovery. |
 
 ### Continuous integration
 
-[`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the suite on
-GitHub Actions on every push and pull request:
+[`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs on GitHub
+Actions for every pull request and every push to `main`. A lint job checks the
+code with `ruff`, and four jobs run the suite:
 
 | Job | Runner | Secret store under test |
 |---|---|---|
-| Windows, Credential Manager | `windows-latest`, Python 3.13 | Credential Manager |
+| Windows, Credential Manager | `windows-latest`, Python 3.14 | Credential Manager |
 | macOS, Keychain | `macos-latest`, Python 3.13 | A temporary, unlocked keychain set as the default, so no dialog can block |
 | Linux, Secret Service | `ubuntu-latest`, Python 3.13 | `gnome-keyring` in a `dbus-run-session`, unlocked from stdin |
 | Linux, no secret store, Python 3.8 | `ubuntu-22.04`, Python 3.8 | None: checks the no-cache fallback and the minimum Python version |
+
+Only the Linux Secret Service job contacts `uuidentity.plus4u.net`. The actions
+are pinned to commit hashes.
 
 What CI cannot cover is a real sign-in, which needs a person and MFA. Check that
 by hand once per OS: `token` through a pipe, a second call without a browser,
@@ -371,12 +395,12 @@ by hand once per OS: `token` through a pipe, a second call without a browser,
 
 ## Platform status
 
-All four CI jobs pass on `main`. The whole suite runs in a few seconds on every OS.
+All four CI test jobs pass on `main`. The whole suite runs in well under a minute on every OS.
 On each OS, the secret store tests run against the real store, not a mock.
 
 | OS | Automated tests | Real sign-in with a Plus4U account |
 |---|---|---|
-| Windows | Pass in CI and locally (Credential Manager) | Not run yet |
+| Windows | Pass in CI and locally (Credential Manager) | Verified with PKCE: browser sign-in, token returned through a pipe and cached |
 | macOS | Pass in CI (Keychain, temporary keychain) | Not run yet |
 | Linux | Pass in CI: Secret Service via gnome-keyring, and no store on Python 3.8 | Not run yet |
 

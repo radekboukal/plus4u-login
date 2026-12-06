@@ -27,9 +27,12 @@ Commands:
 """
 from __future__ import annotations
 
+__version__ = "1.0.0"
+
 import argparse
 import base64
 import errno
+import hashlib
 import hmac
 import http.client
 import http.server
@@ -123,7 +126,7 @@ class WindowsStore:
 
     name = "Windows Credential Manager"
     LIMIT_BYTES = 2560
-    CHUNK_CHARS = 1200
+    CHUNK_UNITS = 1200               # UTF-16 code units per chunk (2400 bytes)
     MAX_CHUNKS = 64                  # bounds reading a tampered index
     TYPE_GENERIC, PERSIST_LOCAL_MACHINE, ERROR_NOT_FOUND = 1, 2, 1168
 
@@ -167,10 +170,30 @@ class WindowsStore:
             if err != self.ERROR_NOT_FOUND:
                 raise OSError(err, f"CredDeleteW failed for {target}")
 
+    def _delete_chunks(self, first: int) -> None:
+        """Removes every chunk entry from `first` on. It does not trust the index, which may be
+        corrupt or gone while chunks holding parts of a token are still there."""
+        for i in range(first, self.MAX_CHUNKS + 1):
+            self._delete(self._target(i))
+
     def _chunk_count(self, raw: str | None) -> int:
         index = _json_dict(raw)
         chunks = index.get("chunks") if index else None
         return chunks if type(chunks) is int and 0 < chunks <= self.MAX_CHUNKS else 0
+
+    @classmethod
+    def _split(cls, value: str) -> list[str]:
+        """Parts of at most CHUNK_UNITS UTF-16 code units. A character outside the Basic
+        Multilingual Plane takes two units and is never cut in half."""
+        parts, start, units = [], 0, 0
+        for i, char in enumerate(value):
+            size = 2 if ord(char) > 0xFFFF else 1
+            if units + size > cls.CHUNK_UNITS:
+                parts.append(value[start:i])
+                start, units = i, 0
+            units += size
+        parts.append(value[start:])
+        return parts
 
     def read(self) -> str | None:
         raw = self._read(self._target())
@@ -181,26 +204,22 @@ class WindowsStore:
         return None if any(p is None for p in parts) else "".join(parts)
 
     def write(self, value: str) -> None:
-        old = self._chunk_count(self._read(self._target()))
         if len(value.encode("utf-16-le")) <= self.LIMIT_BYTES:
             new = 0
             self._write(self._target(), value)
         else:
-            parts = [value[i:i + self.CHUNK_CHARS] for i in range(0, len(value), self.CHUNK_CHARS)]
+            parts = self._split(value)
             if len(parts) > self.MAX_CHUNKS:
                 raise OSError(errno.EFBIG, "value too large for Credential Manager")
             new = len(parts)
             for i, part in enumerate(parts, 1):
                 self._write(self._target(i), part)
             self._write(self._target(), json.dumps({"chunks": new}))
-        for i in range(new + 1, old + 1):
-            self._delete(self._target(i))
+        self._delete_chunks(new + 1)
 
     def delete(self) -> None:
-        old = self._chunk_count(self._read(self._target()))
         self._delete(self._target())
-        for i in range(1, old + 1):
-            self._delete(self._target(i))
+        self._delete_chunks(1)
 
 
 class MacKeychainStore:
@@ -311,6 +330,11 @@ class SecretToolStore:
         self._check(result, "clear")
 
 
+def _uses_secret_tool() -> bool:
+    """True where the secret store is reached through the secret-tool command (Linux, other Unixes)."""
+    return os.name != "nt" and sys.platform != "darwin"
+
+
 def open_store():
     """The platform's secret store, or None when there is none."""
     try:
@@ -332,7 +356,7 @@ def open_store():
 def _json_dict(raw: str | bytes | None) -> dict | None:
     try:
         value = json.loads(raw or "")
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply to parse
         return None
     return value if isinstance(value, dict) else None
 
@@ -418,7 +442,9 @@ def http_json(url: str, body: dict | None = None) -> dict:
         with _OPENER.open(urllib.request.Request(url, data=data, headers=headers), timeout=HTTP_TIMEOUT_S) as resp:
             result = _json_dict(resp.read())
     except urllib.error.HTTPError as exc:
-        raise LoginError(f"HTTP {exc.code} from {parsed.netloc}{_error_summary(exc.read())}") from None
+        with exc:  # closes the response
+            summary = _error_summary(exc.read())
+        raise LoginError(f"HTTP {exc.code} from {parsed.netloc}{summary}") from None
     except (OSError, http.client.HTTPException) as exc:  # URLError, timeouts, dropped connections
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         raise LoginError(f"Cannot reach {parsed.netloc}: {printable(str(reason))}") from None
@@ -429,6 +455,9 @@ def http_json(url: str, body: dict | None = None) -> dict:
 
 def get_metadata() -> dict:
     meta = http_json(f"{OIDC_URI}/.well-known/openid-configuration")
+    issuer = meta.get("issuer")
+    if not isinstance(issuer, str) or issuer.rstrip("/") != OIDC_URI:
+        raise LoginError("OIDC metadata names another issuer than PLUS4U_OIDC_URI")
     for key in ("authorization_endpoint", "token_endpoint"):
         if not isinstance(meta.get(key), str) or urllib.parse.urlsplit(meta[key]).scheme != "https":
             raise LoginError(f"OIDC metadata has no HTTPS {key}")
@@ -473,6 +502,9 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:  # the request line holds the code: never log it
         pass
 
+    def version_string(self) -> str:  # the default Server header names the Python version
+        return "plus4u-login"
+
     def _reply(self, status: int, text: str) -> None:
         body = f"<html><body><h2>{text}</h2></body></html>".encode("utf-8")
         self.send_response(status)
@@ -496,19 +528,20 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
         codes = params.get("code", [])
         with cb.lock:
             if cb.done.is_set():
-                self._reply(404, "Not found")
-                return
-            if len(codes) == 1 and codes[0].strip():
+                status, text = 404, "Not found"
+            elif len(codes) == 1 and codes[0].strip():
                 cb.code = codes[0]
-                self._reply(200, "Login successful. You can close this window.")
+                status, text = 200, "Login successful. You can close this window."
             elif "error" in params or "uuAppErrorMap" in params:
                 detail = " ".join(params[k][0] for k in ("error", "error_description", "uuAppErrorMap") if k in params)
                 cb.error = f"Sign-in failed: {printable(detail)}"
-                self._reply(400, "Authentication failed")
+                status, text = 400, "Authentication failed"
             else:
-                self._reply(400, "Missing authorization result")
-                return
-            cb.done.set()
+                status, text = 400, "Missing authorization result"
+            if cb.code or cb.error:
+                cb.done.set()
+        # Replied only after the result is recorded: a browser that hangs up early cannot lose it.
+        self._reply(status, text)
 
 
 def start_callback(state: str) -> tuple[int, _Callback, list[_LoopbackServer]]:
@@ -527,7 +560,7 @@ def start_callback(state: str) -> tuple[int, _Callback, list[_LoopbackServer]]:
             servers = [v4]  # no IPv6 loopback on this machine
         for srv in servers:
             srv.callback = cb
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         return port, cb, servers
     raise LoginError("Could not reserve a loopback port for the sign-in callback")
 
@@ -548,35 +581,55 @@ def _has_gui() -> bool:
 
 def _open_browser_quietly(url: str) -> None:
     """Starts the browser with stdout and stderr on the null device. It then neither writes into
-    the caller's token pipe nor keeps the caller's pipes open while it runs."""
-    sys.stdout.flush()
-    sys.stderr.flush()
-    saved = os.dup(1), os.dup(2)
+    the caller's token pipe nor keeps the caller's pipes open while it runs.
+
+    Also works where a standard stream is missing (pythonw.exe, a service, a GUI application):
+    sys.stdout / sys.stderr are then None and descriptor 1 / 2 may not exist."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (AttributeError, OSError, ValueError):  # None, a closed descriptor, a closed file
+            pass
+    saved = []  # (descriptor, its copy) for each standard descriptor that exists
+    for fd in (1, 2):
+        try:
+            saved.append((fd, os.dup(fd)))
+        except OSError:
+            pass  # no such descriptor: nothing to protect
     devnull = os.open(os.devnull, os.O_WRONLY)
     try:
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
+        for fd, _copy in saved:
+            os.dup2(devnull, fd)
         webbrowser.open(url)
     finally:
-        os.dup2(saved[0], 1)
-        os.dup2(saved[1], 2)
-        for fd in (*saved, devnull):
-            os.close(fd)
+        for fd, copy in saved:
+            os.dup2(copy, fd)
+            os.close(copy)
+        os.close(devnull)
 
 
 def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
     """Interactive sign-in. Returns {"token", "expiresAt": datetime}."""
     meta = get_metadata()
+    # PKCE (RFC 7636, S256): the client secret is public, so without it anyone who sees the
+    # authorization code could redeem it. Used whenever the provider says it supports S256.
+    methods = meta.get("code_challenge_methods_supported")
+    verifier = secrets.token_urlsafe(64) if isinstance(methods, list) and "S256" in methods else None
     port, cb, servers = start_callback(secrets.token_hex(16))
     redirect_uri = f"http://localhost:{port}"
     try:
-        auth_url = meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+        query = {
             "client_id": OIDC_CLIENT_ID,
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "scope": OIDC_SCOPE,
             "state": cb.state.decode("ascii"),
-        })
+        }
+        if verifier:
+            digest = hashlib.sha256(verifier.encode("ascii")).digest()
+            query["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+            query["code_challenge_method"] = "S256"
+        auth_url = meta["authorization_endpoint"] + "?" + urllib.parse.urlencode(query)
         eprint("Sign in to Plus4U in the browser. If no browser opened, open this URL:")
         eprint(auth_url)
         if open_browser and _has_gui():
@@ -589,14 +642,17 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
     finally:
         stop_callback(servers)
 
-    response = http_json(meta["token_endpoint"], {
+    grant = {
         "grant_type": "authorization_code",
         "code": code,
         "client_id": OIDC_CLIENT_ID,
         "client_secret": OIDC_CLIENT_SECRET,
         "scope": OIDC_SCOPE,
         "redirect_uri": redirect_uri,
-    })
+    }
+    if verifier:
+        grant["code_verifier"] = verifier
+    response = http_json(meta["token_endpoint"], grant)
     token = response.get("id_token") or response.get("access_token")
     if not isinstance(token, str) or not token:
         raise LoginError("Authentication failed - no token in the token response")
@@ -614,7 +670,7 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
         raise LoginError("The token has an invalid expiry") from None
     if expiry <= now:
         raise LoginError("Received an already expired token")
-    eprint(f"Signed in as {claims.get('uuidentity')}, token valid until {iso(expiry)}.")
+    eprint(f"Signed in as {printable(str(claims.get('uuidentity')))}, token valid until {iso(expiry)}.")
     return {"token": token, "expiresAt": expiry}
 
 
@@ -627,7 +683,8 @@ def get_token(force: bool = False, use_cache: bool = True, open_browser: bool = 
     Raises LoginError when no token can be obtained."""
     store = open_store() if use_cache else None
     if use_cache and store is None:
-        eprint("Warning: no OS secret store found (install secret-tool on Linux); the token is not cached.")
+        hint = " Install secret-tool to cache it." if _uses_secret_tool() else ""
+        eprint(f"Warning: no OS secret store found; the token is not cached.{hint}")
     if store and not force:
         cached = read_cache(store)
         if cached:
@@ -692,6 +749,7 @@ def _positive_int(value: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Standalone interactive Plus4U login (stdlib only).")
+    parser.add_argument("--version", action="version", version=f"plus4u-login {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     p_token = sub.add_parser("token", help="write a valid token to stdout (pipe only); signs in if needed")
     p_token.add_argument("--force", action="store_true", help="sign in even if a valid token is cached")

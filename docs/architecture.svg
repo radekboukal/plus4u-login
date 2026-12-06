@@ -48,7 +48,7 @@
 
   <rect class="mod" x="320" y="232" width="320" height="58" rx="8"/>
   <text class="t" x="480" y="256" text-anchor="middle">OIDC client</text>
-  <text class="s" x="480" y="276" text-anchor="middle">discovery · code exchange</text>
+  <text class="s" x="480" y="276" text-anchor="middle">discovery · PKCE · code exchange</text>
 
   <rect class="mod" x="320" y="298" width="320" height="58" rx="8"/>
   <text class="t" x="480" y="322" text-anchor="middle">Loopback callback</text>

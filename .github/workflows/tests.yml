@@ -1,14 +1,32 @@
 name: tests
 
 on:
+  # Branches are tested through their pull request; a push trigger for every branch
+  # would run each pull-request commit twice.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # Default rule set: syntax errors, undefined names, unused imports and variables.
+      - run: pipx run ruff check .
+
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -17,9 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.14 is the version of the portable Python that the README describes for Windows.
           - name: Windows, Credential Manager
             os: windows-latest
-            python: "3.13"
+            python: "3.14"
             store: windows
           - name: macOS, Keychain
             os: macos-latest
@@ -36,11 +55,15 @@ jobs:
     env:
       # The tests fail (instead of skipping) if a different secret store is found.
       PLUS4U_TEST_EXPECT_STORE: ${{ matrix.store }}
+      # Only one job contacts uuidentity.plus4u.net, so an outage there fails one job, not four.
+      PLUS4U_TEST_SKIP_NETWORK: ${{ matrix.store != 'secret-tool' && '1' || '' }}
       PYTHONUNBUFFERED: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python }}
 
