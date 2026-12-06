@@ -28,6 +28,7 @@ Tests run on Windows, macOS and Linux in
 | `plus4u_login.py` | The tool: one file, standard library only. |
 | `.python/` | A copy of the official Windows embeddable Python 3.14.10 package (Windows only). Nothing is installed, and nothing is added to PATH or the registry. It is listed in `.gitignore`; see [Recreating the portable Python](#recreating-the-portable-python-for-windows). |
 | `docs/architecture.svg` | The architecture diagram as a static image. |
+| `CHANGELOG.md` | What changed in each version. |
 | `tests/` | The test suite (`unittest`, standard library only) and a helper that runs the CLI with a mocked sign-in. |
 | `.github/workflows/tests.yml` | CI: runs the tests on Windows, macOS and Linux. |
 
@@ -83,8 +84,9 @@ get_token(force=False, use_cache=True, open_browser=True, timeout_s=300) -> str
 
 - It raises `plus4u_login.LoginError` when no token can be obtained.
 - When it has to sign in, it opens the browser, writes messages to stderr and
-  blocks for up to `timeout_s` seconds. Keep that in mind for GUI applications
-  and services.
+  waits up to `timeout_s` seconds for the browser callback. Discovery, browser
+  startup, token exchange and access to the OS secret store take additional time.
+  GUI applications should call it off the UI thread.
 - It also works in a process without stdout and stderr, such as `pythonw.exe`
   or a service. The messages are then lost, including the sign-in URL; they are
   never written to stdout instead.
@@ -116,9 +118,9 @@ and does not import modules from the current directory.
 | `--force` | Signs in even if a valid token is cached. |
 | `--no-cache` | Neither reads nor writes the secret store, so it always signs in. |
 | `--no-browser` | Does not open the browser. Open the URL printed on stderr yourself. |
-| `--timeout SECONDS` | How long to wait for the sign-in (default 300, must be positive). |
+| `--timeout SECONDS` | Seconds to wait for the browser callback after launching the browser (default 300, must be positive). |
 | `status` | Prints JSON with `authenticated`, `uuIdentity`, `expiresAt` and `store`. It never prints the token. |
-| `logout` | Removes the cached token. It does not end your Plus4U session in the browser. |
+| `logout` | Removes the cached token. Returns exit code 1 if the secret store is unavailable. The browser session stays active. |
 | `--version` | Prints `plus4u-login <version>` to stdout. From Python, read `plus4u_login.__version__`. |
 
 | Exit code | Meaning |
@@ -153,7 +155,7 @@ you change either one, the old cached token is ignored and the tool signs in aga
 |---|---|
 | `Refusing to write the token: stdout must be a pipe ...` | This is intended. Capture the output (`$token = & ...`, `TOKEN=$(...)`), or call `get_token()` from Python. To check the sign-in, use `status`. |
 | `Python was not found; run without arguments to install from the Microsoft Store` | `python` resolved to the Microsoft Store stub because no Python is on PATH. Call `.\.python\python.exe` or use its full path. |
-| `Browser login timed out` | The sign-in was not completed within `--timeout` seconds. Run it again. |
+| `Browser login timed out` | The browser callback did not arrive within `--timeout` seconds. Run it again. |
 | `Invalid OAuth state` in the browser | The callback did not come from the current sign-in attempt, for example from an old tab. Start again. |
 | `Sign-in failed: ...` | The provider rejected the sign-in, or you cancelled it. The reason follows. |
 | `HTTP 3xx from ...` | The provider answered with a redirect, which the tool refuses on purpose. Check `PLUS4U_OIDC_URI`. |
@@ -172,15 +174,15 @@ you change either one, the old cached token is ignored and the tool signs in aga
 - The token goes only to a pipe or to the calling Python code. It is never
   logged, written to a file, put in argv or in the environment, and `status`
   never shows it.
-- The browser is started with its stdout and stderr on the null device, so it
-  can neither write into the token nor keep your application's pipes open. This
-  also holds when the process was started without stdin or stderr.
+- The browser is started by a short-lived helper process with its stdin, stdout
+  and stderr on the null device, so it can neither write into the token nor keep
+  your application's pipes open. This also holds when the process was started
+  without stdin or stderr.
 - A token is accepted only as three base64url parts (`header.payload.signature`),
   so nothing with white space or control characters reaches your application.
 - The callback listens only on loopback (IPv4 and IPv6, exclusive bind on
   Windows), with exact `state` matching, one-time use and no request logging.
-- The sign-in uses PKCE with S256 whenever the provider advertises it, as Plus4U
-  does. An authorization code is then useless to anyone who intercepts it,
+- Sign-in requires PKCE with S256. An authorization code is then useless to anyone who intercepts it,
   because only this process holds the matching verifier.
 - It talks to the identity provider over HTTPS only, with the system's
   certificate store, and does not follow redirects.
@@ -193,9 +195,8 @@ you change either one, the old cached token is ignored and the tool signs in aga
 - **Broad audience.** The devkit scope makes the token acceptable to essentially
   any uuApp. Treat it like a password for its lifetime (about an hour).
 - **Shared public client.** The client ID and secret are public, so they do not
-  prove which program is signing in. With a provider that does not list `S256`
-  in `code_challenge_methods_supported`, the tool signs in without PKCE and
-  relies on `state` plus the loopback redirect.
+  prove which program is signing in. Discovery must list `S256` in
+  `code_challenge_methods_supported` before the tool opens a browser.
 - **The secret store isolates users, not applications.** Other processes running
   as you can read the cached token: without a prompt on Windows and Linux; on
   macOS the keychain may ask first. Use `--no-cache` if that matters more than
@@ -303,10 +304,12 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - If the provider redirects back with `error`, `error_description` or
      `uuAppErrorMap`, the tool reports that reason and stops.
 3. **Browser.** It prints the authorization URL to stderr and opens it in the
-   default browser, with the browser's stdout and stderr on the null device. The
+   default browser. A helper process does that: the tool runs its own Python
+   interpreter (`sys.executable`) with the standard streams on the null device
+   and waits up to 10 seconds for it. If the helper fails, the tool says so and
+   you open the printed URL yourself. The
    parameters are appended correctly even if the provider's authorization
-   endpoint already has a query. If
-   the provider lists `S256` in `code_challenge_methods_supported`, the URL
+   endpoint already has a query. The URL
    carries a PKCE `code_challenge`: the SHA-256 hash of a fresh random
    `code_verifier` that never leaves this process until the token exchange. On
    Linux without `DISPLAY` or `WAYLAND_DISPLAY`, for example over SSH, it does not
@@ -314,8 +317,7 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    Plus4U page, including any second factor. The tool never sees your password.
    It waits for the callback in short steps, so that Ctrl+C can cancel the sign-in
    promptly, also on Windows with an older Python.
-4. **Token exchange.** It posts the code, with the PKCE `code_verifier` when one
-   was used, to the token endpoint and uses `id_token`, or `access_token` if
+4. **Token exchange.** It posts the code, with the PKCE `code_verifier`, to the token endpoint and uses `id_token`, or `access_token` if
    there is no `id_token`.
    - The token must have the form of a JWT: three base64url parts separated by
      dots. Anything else is refused.
@@ -325,18 +327,23 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - An `id_token` must name `PLUS4U_OIDC_URI` in its `iss` claim and the client
      ID in its `aud` claim, or the sign-in fails. An `access_token` used as the
      fallback is not checked this way.
-   - The expiry is the earlier of `expires_in` and the JWT `exp` claim. If
-     neither is present, it defaults to 1 hour.
+   - An ID token must include a numeric `exp`. The tool uses the earlier of that
+     expiry and `expires_in` when both are available. An access token with neither
+     value gets a one-hour default. A fresh token must also pass the five-minute
+     remaining-lifetime check before it is returned.
    - If the provider returns an error, only its error codes are printed, never
      the response body.
 
 ### Token cache
 
 The cached value is
-`{"token": "<JWT>", "expiresAt": "<ISO 8601 UTC>", "provider": "<OIDC URI>", "client": "<client ID>"}`,
+`{"version": 2, "token": "<JWT>", "expiresAt": "<ISO 8601 UTC>", "provider": "<OIDC URI>", "client": "<client ID>"}`,
 stored under service `plus4u-login`, account `token`.
 
-A cached token is used only if all three hold:
+The first call after upgrading signs in again. Older entries lack a record that
+the mandatory PKCE and ID token expiry checks were applied.
+
+A current-format cached token is used only if all three hold:
 - it was cached for the current provider and client;
 - it is a JWT;
 - it stays valid for at least 5 more minutes.
@@ -345,10 +352,14 @@ Otherwise the tool signs in again and overwrites it.
 
 | OS | Secret store | How the tool talks to it |
 |---|---|---|
-| Windows | Credential Manager, generic credential `plus4u-login/token`, encrypted with DPAPI for your user, kept on this computer (does not roam) | Win32 `CredReadW` / `CredWriteW` / `CredDeleteW` via `ctypes`. A credential holds at most 2560 bytes, so a longer value is split into `plus4u-login/token/1..N` (at most 64 parts), and the main entry then holds `{"chunks": N, "sha256": "<digest of the value>"}`. Parts that do not match the digest count as "no cached token": that happens when another process is replacing the token at that moment. |
+| Windows | Credential Manager, generic credential `plus4u-login/token`, encrypted with DPAPI for your user, kept on this computer (does not roam) | Win32 `CredReadW` / `CredWriteW` / `CredDeleteW` via `ctypes`. A credential holds at most 2560 bytes, so a longer value is split into `plus4u-login/token/1..N` (at most 64 parts), and the main entry then holds `{"chunks": N, "sha256": "<digest of the value>"}`. An empty lock file in the user’s local application data serializes reads, writes and deletes across processes. The digest detects incomplete writes. |
 | macOS | Login keychain, generic password (service `plus4u-login`, account `token`) | `Security.framework` via `ctypes` (`SecKeychainFindGenericPassword`, `SecKeychainAddGenericPassword` and related functions). Writes and deletes look the item up without decrypting it, so they do not trigger a keychain prompt. |
 | Linux | Secret Service (GNOME Keyring, KWallet) | The `secret-tool` command from libsecret. The secret travels only over stdin/stdout, never in command-line arguments. Each call times out after 120 s, which leaves time to answer an unlock prompt. |
 | Linux without `secret-tool` | none | No cache, with a warning on stderr. Every call signs in. |
+
+On Windows, reads, writes and deletes of the cache are serialized between
+processes by a lock on the empty file `%LOCALAPPDATA%\plus4u-login\cache.lock`.
+The token is never written there. Without `LOCALAPPDATA` the cache is not used.
 
 To remove the cached token, run `python -I plus4u_login.py logout`. On Windows,
 it also removes every chunk entry, even when the main entry is damaged or
@@ -391,7 +402,7 @@ python3 -I -m unittest discover -s tests -v
 |---|---|
 | Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index, a lost index, parts that do not belong to the index, a corrupt entry and characters that take two UTF-16 units. |
 | Cache | Reuse, provider and client binding, the 5-minute rule, corrupt, tampered or deeply nested entries, the shape of a token, and a store that refuses to read and write. |
-| Sign-in | The authorization request, an authorization endpoint that already has a query, waiting in short steps, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
+| Sign-in | The authorization request, an authorization endpoint that already has a query, waiting in short steps, PKCE with S256 and a fresh verifier each time, rejection of providers without advertised S256 support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
 | CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr, and one where only stdin, stdout or stderr is missing. |
 | Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
 | Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, another port when `::1` is taken, IPv4 alone, bad state, path and code, an idle preconnect, replay, provider errors, a browser that hangs up before the reply, no Python version in the reply. |
@@ -433,7 +444,7 @@ On each OS, the secret store tests run against the real store, not a mock.
 
 - **No refresh.** A token lives about an hour. After that, the next call opens the
   browser again.
-- **No lock between processes.** Two calls that start at the same time, with no
+- **Concurrent sign-ins.** Two calls that start at the same time, with no
   usable token cached, each open the browser. Run one call and let the others
   wait for it.
 - **macOS keychain prompt.** After a Python upgrade, or when another interpreter

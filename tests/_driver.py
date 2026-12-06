@@ -9,7 +9,6 @@ The test service name comes from PLUS4U_LOGIN_TEST_SERVICE.
 import base64
 import json
 import os
-import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -20,15 +19,12 @@ m.KEYRING_SERVICE = os.environ["PLUS4U_LOGIN_TEST_SERVICE"]
 mode = sys.argv[1]
 
 
-def fake_browser(_url):
-    subprocess.Popen([sys.executable, "-c", "import sys; print('JUNK OUT'); sys.stderr.write('JUNK ERR')"]).wait()
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])  # a browser that stays open
-
-
 def fake_login(open_browser=True, timeout_s=300):
     sys.stderr.write("FAKE-LOGIN\n")
     if mode == "noisy":
-        m.webbrowser.open = fake_browser
+        m._BROWSER_SCRIPT = (
+            "import subprocess, sys; print('JUNK OUT'); print('JUNK ERR', file=sys.stderr); "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])")
         m._open_browser_quietly("https://example.invalid/")
     exp = datetime.now(timezone.utc) + timedelta(hours=1)
 
