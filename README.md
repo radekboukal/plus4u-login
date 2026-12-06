@@ -28,6 +28,7 @@ Tests run on Windows, macOS and Linux in
 | `plus4u_login.py` | The tool: one file, standard library only. |
 | `.python/` | A copy of the official Windows embeddable Python 3.14.10 package (Windows only). Nothing is installed, and nothing is added to PATH or the registry. It is listed in `.gitignore`; see [Recreating the portable Python](#recreating-the-portable-python-for-windows). |
 | `docs/architecture.svg` | The architecture diagram as a static image. |
+| `CHANGELOG.md` | What changed in each version. |
 | `tests/` | The test suite (`unittest`, standard library only) and a helper that runs the CLI with a mocked sign-in. |
 | `.github/workflows/tests.yml` | CI: runs the tests on Windows, macOS and Linux. |
 
@@ -173,9 +174,10 @@ you change either one, the old cached token is ignored and the tool signs in aga
 - The token goes only to a pipe or to the calling Python code. It is never
   logged, written to a file, put in argv or in the environment, and `status`
   never shows it.
-- The browser is started with its stdout and stderr on the null device, so it
-  can neither write into the token nor keep your application's pipes open. This
-  also holds when the process was started without stdin or stderr.
+- The browser is started by a short-lived helper process with its stdin, stdout
+  and stderr on the null device, so it can neither write into the token nor keep
+  your application's pipes open. This also holds when the process was started
+  without stdin or stderr.
 - A token is accepted only as three base64url parts (`header.payload.signature`),
   so nothing with white space or control characters reaches your application.
 - The callback listens only on loopback (IPv4 and IPv6, exclusive bind on
@@ -302,7 +304,10 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - If the provider redirects back with `error`, `error_description` or
      `uuAppErrorMap`, the tool reports that reason and stops.
 3. **Browser.** It prints the authorization URL to stderr and opens it in the
-   default browser, with the browser's stdout and stderr on the null device. The
+   default browser. A helper process does that: the tool runs its own Python
+   interpreter (`sys.executable`) with the standard streams on the null device
+   and waits up to 10 seconds for it. If the helper fails, the tool says so and
+   you open the printed URL yourself. The
    parameters are appended correctly even if the provider's authorization
    endpoint already has a query. The URL
    carries a PKCE `code_challenge`: the SHA-256 hash of a fresh random
@@ -351,6 +356,10 @@ Otherwise the tool signs in again and overwrites it.
 | macOS | Login keychain, generic password (service `plus4u-login`, account `token`) | `Security.framework` via `ctypes` (`SecKeychainFindGenericPassword`, `SecKeychainAddGenericPassword` and related functions). Writes and deletes look the item up without decrypting it, so they do not trigger a keychain prompt. |
 | Linux | Secret Service (GNOME Keyring, KWallet) | The `secret-tool` command from libsecret. The secret travels only over stdin/stdout, never in command-line arguments. Each call times out after 120 s, which leaves time to answer an unlock prompt. |
 | Linux without `secret-tool` | none | No cache, with a warning on stderr. Every call signs in. |
+
+On Windows, reads, writes and deletes of the cache are serialized between
+processes by a lock on the empty file `%LOCALAPPDATA%\plus4u-login\cache.lock`.
+The token is never written there. Without `LOCALAPPDATA` the cache is not used.
 
 To remove the cached token, run `python -I plus4u_login.py logout`. On Windows,
 it also removes every chunk entry, even when the main entry is damaged or
