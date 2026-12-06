@@ -52,7 +52,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 # --------------------------------------------------------------------------------------
@@ -104,6 +104,7 @@ def printable(text: str, limit: int = 300) -> str:
 
 if os.name == "nt":
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -133,8 +134,7 @@ class WindowsStore:
 
     A credential holds at most 2560 bytes of UTF-16, so a longer value is split into
     "<service>/<account>/1..N" and the main entry holds {"chunks": N, "sha256": "<of the value>"}.
-    The digest ties the parts to their index: writing is not atomic, so a reader may meet
-    the index of one value and parts of another while a second process replaces the token."""
+    A per-user lock serializes cache operations. The digest detects incomplete writes."""
 
     name = "Windows Credential Manager"
     LIMIT_BYTES = 2560
@@ -211,34 +211,58 @@ class WindowsStore:
         parts.append(value[start:])
         return parts
 
+    @staticmethod
+    @contextmanager
+    def _lock():
+        """Lock one byte in the user's local profile across threads and processes.
+
+        Windows releases the lock on close or process exit. Keep the empty file
+        at a stable path so all callers lock the same file.
+        """
+        profile = os.environ.get("LOCALAPPDATA")
+        if not profile:
+            raise OSError("LOCALAPPDATA is unavailable for the credential cache lock")
+        directory = os.path.join(profile, "plus4u-login")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "cache.lock"), "a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
     def read(self) -> str | None:
-        raw = self._read(self._target())
-        count = self._chunk_count(raw)
-        if not count:
-            return raw
-        parts = [self._read(self._target(i)) for i in range(1, count + 1)]
-        if any(p is None for p in parts):
-            return None
-        value = "".join(parts)
-        return value if _json_dict(raw).get("sha256") == self._digest(value) else None
+        with self._lock():
+            raw = self._read(self._target())
+            count = self._chunk_count(raw)
+            if not count:
+                return raw
+            parts = [self._read(self._target(i)) for i in range(1, count + 1)]
+            if any(p is None for p in parts):
+                return None
+            value = "".join(parts)
+            return value if _json_dict(raw).get("sha256") == self._digest(value) else None
 
     def write(self, value: str) -> None:
-        if len(value.encode("utf-16-le")) <= self.LIMIT_BYTES:
-            new = 0
-            self._write(self._target(), value)
-        else:
-            parts = self._split(value)
-            if len(parts) > self.MAX_CHUNKS:
-                raise OSError(errno.EFBIG, "value too large for Credential Manager")
-            new = len(parts)
-            for i, part in enumerate(parts, 1):
-                self._write(self._target(i), part)
-            self._write(self._target(), json.dumps({"chunks": new, "sha256": self._digest(value)}))
-        self._delete_chunks(new + 1)
+        with self._lock():
+            if len(value.encode("utf-16-le")) <= self.LIMIT_BYTES:
+                new = 0
+                self._write(self._target(), value)
+            else:
+                parts = self._split(value)
+                if len(parts) > self.MAX_CHUNKS:
+                    raise OSError(errno.EFBIG, "value too large for Credential Manager")
+                new = len(parts)
+                for i, part in enumerate(parts, 1):
+                    self._write(self._target(i), part)
+                self._write(self._target(), json.dumps({"chunks": new, "sha256": self._digest(value)}))
+            self._delete_chunks(new + 1)
 
     def delete(self) -> None:
-        self._delete(self._target())
-        self._delete_chunks(1)
+        with self._lock():
+            self._delete(self._target())
+            self._delete_chunks(1)
 
 
 class MacKeychainStore:
@@ -408,7 +432,9 @@ def read_cache(store) -> dict | None:
     except OSError as exc:
         eprint(f"Warning: cannot read the token cache ({store.name}): {exc}")
         return None
-    if not cached or cached.get("provider") != OIDC_URI or cached.get("client") != OIDC_CLIENT_ID:
+    if not cached or cached.get("version") != 2:
+        return None  # older entries predate mandatory PKCE and ID token expiry checks
+    if cached.get("provider") != OIDC_URI or cached.get("client") != OIDC_CLIENT_ID:
         return None  # nothing cached, or cached for another provider / client
     token, expires = cached.get("token"), cached.get("expiresAt")
     if not isinstance(token, str) or not isinstance(expires, str):
@@ -424,7 +450,7 @@ def read_cache(store) -> dict | None:
 
 
 def write_cache(store, token: str, expiry: datetime) -> None:
-    value = {"token": token, "expiresAt": iso(expiry), "provider": OIDC_URI, "client": OIDC_CLIENT_ID}
+    value = {"version": 2, "token": token, "expiresAt": iso(expiry), "provider": OIDC_URI, "client": OIDC_CLIENT_ID}
     try:
         store.write(json.dumps(value, separators=(",", ":")))
     except OSError as exc:
@@ -604,49 +630,29 @@ def _has_gui() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def _open_browser_quietly(url: str) -> None:
-    """Starts the browser with stdout and stderr on the null device. It then neither writes into
-    the caller's token pipe nor keeps the caller's pipes open while it runs.
+_BROWSER_SCRIPT = "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)"
 
-    Also works where a standard stream is missing (pythonw.exe, a service, a GUI application):
-    sys.stdout / sys.stderr are then None and descriptor 1 / 2 may not exist."""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except (AttributeError, OSError, ValueError):  # None, a closed descriptor, a closed file
-            pass
-    # A new descriptor takes the lowest free number. Missing standard descriptors are therefore
-    # filled with the null device first: a copy of the token pipe made below would otherwise
-    # become descriptor 0 or 2, which the browser inherits.
-    opened = [os.open(os.devnull, os.O_RDWR)]
-    saved = []  # (descriptor, its copy) for each standard output descriptor of the caller
+
+def _open_browser_quietly(url: str) -> None:
+    """Only the launcher and its browser inherit the null streams."""
     try:
-        while opened[-1] <= 2:
-            opened.append(os.open(os.devnull, os.O_RDWR))
-        for fd in (1, 2):
-            if fd not in opened:
-                try:
-                    saved.append((fd, os.dup(fd)))
-                except OSError:
-                    pass  # a descriptor without a usable handle (Windows): nothing to protect
-        for fd, _copy in saved:
-            os.dup2(opened[-1], fd)
-        webbrowser.open(url)
-    finally:
-        for fd, copy in saved:
-            os.dup2(copy, fd)
-            os.close(copy)
-        for fd in opened:
-            os.close(fd)
+        subprocess.run([sys.executable, "-I", "-c", _BROWSER_SCRIPT, url],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The URL is already on stderr and the callback can still be completed manually.
+        eprint(f"Browser launcher unavailable ({type(exc).__name__}); open the sign-in URL above.")
 
 
 def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
     """Interactive sign-in. Returns {"token", "expiresAt": datetime}."""
     meta = get_metadata()
     # PKCE (RFC 7636, S256): the client secret is public, so without it anyone who sees the
-    # authorization code could redeem it. Used whenever the provider says it supports S256.
+    # authorization code could redeem it.
     methods = meta.get("code_challenge_methods_supported")
-    verifier = secrets.token_urlsafe(64) if isinstance(methods, list) and "S256" in methods else None
+    if not isinstance(methods, list) or "S256" not in methods:
+        raise LoginError("OIDC provider must advertise PKCE S256")
+    verifier = secrets.token_urlsafe(64)
     port, cb, servers = start_callback(secrets.token_hex(16))
     redirect_uri = f"http://localhost:{port}"
     try:
@@ -657,10 +663,9 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
             "scope": OIDC_SCOPE,
             "state": cb.state.decode("ascii"),
         }
-        if verifier:
-            digest = hashlib.sha256(verifier.encode("ascii")).digest()
-            query["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-            query["code_challenge_method"] = "S256"
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        query["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        query["code_challenge_method"] = "S256"
         endpoint = meta["authorization_endpoint"]  # may already carry a query (RFC 6749, 3.1)
         auth_url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode(query)
         eprint("Sign in to Plus4U in the browser. If no browser opened, open this URL:")
@@ -686,9 +691,8 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
         "client_secret": OIDC_CLIENT_SECRET,
         "scope": OIDC_SCOPE,
         "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
     }
-    if verifier:
-        grant["code_verifier"] = verifier
     response = http_json(meta["token_endpoint"], grant)
     token = response.get("id_token") or response.get("access_token")
     if not isinstance(token, str) or not token:
@@ -702,6 +706,8 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
             raise LoginError("The token was issued by another issuer than PLUS4U_OIDC_URI")
         if aud != OIDC_CLIENT_ID and not (isinstance(aud, list) and OIDC_CLIENT_ID in aud):
             raise LoginError("The token was issued for another client than PLUS4U_OIDC_CLIENT_ID")
+        if type(claims.get("exp")) not in (int, float):
+            raise LoginError("The ID token must contain a numeric exp claim")
     now = datetime.now(timezone.utc)
     try:
         # The earliest of the known expiries: expires_in may describe the access token, not the id_token.
@@ -715,6 +721,7 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
         raise LoginError("The token has an invalid expiry") from None
     if expiry <= now:
         raise LoginError("Received an already expired token")
+    _require_remaining_lifetime(expiry)
     eprint(f"Signed in as {printable(str(claims.get('uuidentity')))}, token valid until {iso(expiry)}.")
     return {"token": token, "expiresAt": expiry}
 
@@ -722,6 +729,11 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
 # --------------------------------------------------------------------------------------
 # Public API
 # --------------------------------------------------------------------------------------
+
+def _require_remaining_lifetime(expiry: datetime) -> None:
+    if (expiry - datetime.now(timezone.utc)).total_seconds() <= TOKEN_BUFFER_S:
+        raise LoginError("The token has less than five minutes of usable lifetime remaining")
+
 
 def get_token(force: bool = False, use_cache: bool = True, open_browser: bool = True, timeout_s: int = 300) -> str:
     """A Plus4U token valid for at least 5 more minutes: from the OS cache, or by signing in.
@@ -737,6 +749,7 @@ def get_token(force: bool = False, use_cache: bool = True, open_browser: bool = 
     result = browser_login(open_browser, timeout_s)
     if store:
         write_cache(store, result["token"], result["expiresAt"])
+    _require_remaining_lifetime(result["expiresAt"])  # the store may wait for an unlock prompt
     return result["token"]
 
 
@@ -779,8 +792,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
 def cmd_logout(_args: argparse.Namespace) -> int:
     store = open_store()
-    if store:
-        store.delete()
+    if store is None:
+        raise LoginError("Cannot confirm token removal: OS secret store unavailable")
+    store.delete()
     eprint("Cached token removed")
     return 0
 
@@ -800,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     p_token.add_argument("--force", action="store_true", help="sign in even if a valid token is cached")
     p_token.add_argument("--no-cache", action="store_true", help="neither read nor store the OS cache")
     p_token.add_argument("--no-browser", action="store_true", help="only print the sign-in URL")
-    p_token.add_argument("--timeout", type=_positive_int, default=300, help="seconds to wait for the sign-in")
+    p_token.add_argument("--timeout", type=_positive_int, default=300, help="seconds to wait for the browser callback")
     p_token.set_defaults(func=cmd_token)
     sub.add_parser("status", help="show the cached sign-in (never prints the token)").set_defaults(func=cmd_status)
     sub.add_parser("logout", help="remove the cached token").set_defaults(func=cmd_logout)

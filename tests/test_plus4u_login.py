@@ -96,19 +96,17 @@ class PlatformTests(unittest.TestCase):
             "import os, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "import plus4u_login as m\n"
-            "opened = []\n"
-            "m.webbrowser.open = opened.append\n"
+            "m._BROWSER_SCRIPT = 'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()'\n"
             "sys.stdout = sys.stderr = None\n"
             "os.close(1)\n"
             "os.close(2)\n"
-            "try:\n"
-            "    m._open_browser_quietly('https://example.invalid/')\n"
-            "except BaseException:\n"
-            "    os._exit(3)\n"
-            "os._exit(0 if opened == ['https://example.invalid/'] else 4)\n")
-        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, ROOT],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-        self.assertEqual(p.returncode, 0)
+            "m._open_browser_quietly(sys.argv[2])\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "opened")
+            p = subprocess.run([sys.executable, "-I", "-B", "-c", code, ROOT, marker],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(p.returncode, 0)
+            self.assertTrue(os.path.isfile(marker))
 
     def test_stdout_holds_only_the_token_when_a_standard_stream_is_missing(self):
         # e.g. `python plus4u_login.py token 2>&-` or `<&-`: Python sets the stream to None and
@@ -124,13 +122,7 @@ class PlatformTests(unittest.TestCase):
             "    sys.stdin = None\n"
             "else:\n"
             "    sys.stderr = None\n"
-            "def fake_browser(_url):\n"
-            "    for fd in (0, 1, 2):  # what a browser that inherits the descriptors could write\n"
-            "        try:\n"
-            "            os.write(fd, b'JUNK')\n"
-            "        except OSError:\n"
-            "            pass\n"
-            "m.webbrowser.open = fake_browser\n"
+            "m._BROWSER_SCRIPT = \"import os; os.write(1, b'JUNK'); os.write(2, b'JUNK')\"\n"
             "def fake_login(open_browser=True, timeout_s=300):\n"
             "    m.eprint('MESSAGE')\n"
             "    m._open_browser_quietly('https://example.invalid/')\n"
@@ -144,6 +136,31 @@ class PlatformTests(unittest.TestCase):
                 p = subprocess.run([sys.executable, "-I", "-B", "-c", code, ROOT, str(missing)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
                 self.assertEqual((p.returncode, p.stdout), (0, b"HEADER.PAYLOAD.SIG"))
+
+    def test_overlapping_browser_launches_preserve_host_output(self):
+        # Inspect the real output descriptors while both launcher calls are in progress.
+        arrived = threading.Barrier(3)
+        finish = threading.Event()
+
+        def wait_for_host(*args, **kwargs):
+            arrived.wait(timeout=5)
+            finish.wait(timeout=5)
+
+        original = [os.fstat(fd) for fd in (1, 2)]
+        with mock.patch.object(subprocess, "run", side_effect=wait_for_host):
+            threads = [threading.Thread(target=m._open_browser_quietly, args=("unused",))
+                       for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            try:
+                arrived.wait(timeout=5)
+                for fd, before in zip((1, 2), original):
+                    self.assertEqual(os.fstat(fd).st_mode, before.st_mode)
+                    self.assertTrue(os.path.samestat(before, os.fstat(fd)))
+            finally:
+                finish.set()
+                for thread in threads:
+                    thread.join()
 
     def test_messages_are_dropped_without_stderr(self):
         # print(file=None) would write to stdout, which may be the token pipe.
@@ -213,6 +230,29 @@ class WindowsStoreTests(unittest.TestCase):
     def tearDown(self):
         STORE.delete()
 
+    def test_chunk_writer_waits_for_another_process(self):
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import plus4u_login as m\n"
+            "m.KEYRING_SERVICE = sys.argv[2]\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.buffer.read(1)\n"
+            "m.WindowsStore().write('b' * 4000)\n")
+        STORE.write("a" * 4000)
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", code, ROOT, TEST_SERVICE],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            with STORE._lock():
+                self.assertEqual(child.stdout.readline().strip(), b"ready")
+                child.stdin.write(b"x")
+                child.stdin.flush()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.25)
+                self.assertEqual(STORE._read(STORE._target(1)), "a" * STORE.CHUNK_UNITS)
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=15), 0)
+        self.assertEqual(STORE.read(), "b" * 4000)
+
     def test_chunks_created_and_cleaned_up(self):
         STORE.write(json.dumps({"token": "b" * 4000}))
         self.assertGreaterEqual(windows_entries(), 4)
@@ -277,7 +317,7 @@ class CacheTests(unittest.TestCase):
         STORE.delete()
 
     def write_raw(self, **overrides):
-        value = {"token": jwt(int(self.expiry.timestamp())), "expiresAt": m.iso(self.expiry),
+        value = {"version": 2, "token": jwt(int(self.expiry.timestamp())), "expiresAt": m.iso(self.expiry),
                  "provider": m.OIDC_URI, "client": m.OIDC_CLIENT_ID}
         value.update(overrides)
         STORE.write(json.dumps(value))
@@ -299,7 +339,7 @@ class CacheTests(unittest.TestCase):
         self.assertIsNone(m.read_cache(STORE))
 
     def test_bad_entries_are_ignored(self):
-        for overrides in ({"expiresAt": "2099-01-01T00:00:00"},      # no time zone
+        for overrides in ({"version": None}, {"expiresAt": "2099-01-01T00:00:00"},      # no time zone
                           {"expiresAt": "not a date"},
                           {"token": "not-a-jwt"},
                           {"token": 42}):
@@ -428,6 +468,11 @@ class CliTests(unittest.TestCase):
         p = drive("plain", "token", "--timeout", "0")
         self.assertEqual(p.returncode, 2)
 
+    def test_logout_reports_unavailable_store(self):
+        with mock.patch.object(m, "open_store", return_value=None), mock.patch.object(m, "eprint") as log:
+            self.assertEqual(m.main(["logout"]), 1)
+        self.assertIn("Cannot confirm token removal", log.call_args.args[0])
+
     def test_status_and_logout(self):
         token = drive("plain", "token").stdout
         p = drive("plain", "status")
@@ -438,7 +483,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(info["store"], STORE.name)
         else:
             self.assertEqual((p.returncode, info["authenticated"], info["store"]), (1, False, None))
-        self.assertEqual(drive("plain", "logout").returncode, 0)
+        self.assertEqual(drive("plain", "logout").returncode, 0 if STORE else 1)
         self.assertFalse(json.loads(drive("plain", "status").stdout)["authenticated"])
 
 
@@ -652,20 +697,40 @@ class BrowserLoginTests(unittest.TestCase):
         m.browser_login()
         self.assertNotEqual(self.token_request[1]["code_verifier"], first)
 
-    def test_no_pkce_when_the_provider_does_not_offer_s256(self):
-        for methods in (None, ["plain"], "S256-only-as-text"):
+    def test_missing_pkce_support_stops_before_browser_and_exchange(self):
+        for methods in (None, [], ["plain"], "S256"):
             with self.subTest(methods=methods):
                 self.meta["code_challenge_methods_supported"] = methods
-                m.browser_login()
-                self.assertNotIn("code_challenge", self.auth)
-                self.assertNotIn("code_challenge_method", self.auth)
-                self.assertNotIn("code_verifier", self.token_request[1])
+                with self.assertRaisesRegex(m.LoginError, "PKCE S256"):
+                    m.browser_login()
+                self.assertIsNone(self.auth)
+                self.assertIsNone(self.token_request)
 
     def test_expiry_is_the_earlier_of_exp_and_expires_in(self):
         self.assertEqual(m.browser_login()["expiresAt"], datetime.fromtimestamp(self.exp, timezone.utc))
-        self.token_response["expires_in"] = 60
+        self.token_response["expires_in"] = 600
         seconds = (m.browser_login()["expiresAt"] - datetime.now(timezone.utc)).total_seconds()
-        self.assertTrue(50 < seconds <= 60, seconds)
+        self.assertTrue(590 < seconds <= 600, seconds)
+
+    def test_short_lived_token_is_never_cached_or_returned(self):
+        for response in ({"id_token": jwt(int(time.time()) + 60)},
+                         {"id_token": jwt(self.exp), "expires_in": 60}):
+            with self.subTest(response=response), mock.patch.object(m, "open_store") as store:
+                self.token_response = response
+                with self.assertRaisesRegex(m.LoginError, "five minutes"):
+                    m.get_token(force=True)
+                store.return_value.write.assert_not_called()
+
+    def test_id_token_requires_numeric_exp_even_with_expires_in(self):
+        for exp in (None, "3600", True):
+            with self.subTest(exp=exp):
+                self.token_response = {"id_token": jwt(exp), "expires_in": 3600}
+                with self.assertRaisesRegex(m.LoginError, "numeric exp"):
+                    m.browser_login()
+
+    def test_access_token_can_use_expires_in_without_exp(self):
+        self.token_response = {"access_token": jwt(None), "expires_in": 3600}
+        self.assertEqual(m.browser_login()["token"], self.token_response["access_token"])
 
     def test_messages_name_the_identity_but_never_hold_the_token(self):
         token = m.browser_login()["token"]
@@ -815,6 +880,7 @@ class HttpTests(unittest.TestCase):
     def test_plus4u_discovery(self):
         meta = m.get_metadata()
         self.assertTrue(meta["token_endpoint"].startswith("https://"))
+        self.assertIn("S256", meta.get("code_challenge_methods_supported", []))
 
 
 if __name__ == "__main__":
