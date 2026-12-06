@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      # Default rule set: syntax errors, undefined names, unused imports and variables.
+      # The rules are named in ruff.toml: syntax errors, undefined names, unused imports and variables.
       - run: pipx run ruff check .
 
   test:
@@ -39,6 +39,11 @@ jobs:
           - name: Windows, Credential Manager
             os: windows-latest
             python: "3.14"
+            store: windows
+          # The minimum Python version on Windows: the Credential Manager code runs only there.
+          - name: Windows, Credential Manager, Python 3.8
+            os: windows-latest
+            python: "3.8"
             store: windows
           - name: macOS, Keychain
             os: macos-latest
@@ -55,7 +60,7 @@ jobs:
     env:
       # The tests fail (instead of skipping) if a different secret store is found.
       PLUS4U_TEST_EXPECT_STORE: ${{ matrix.store }}
-      # Only one job contacts uuidentity.plus4u.net, so an outage there fails one job, not four.
+      # Only one job contacts uuidentity.plus4u.net, so an outage there fails one job, not five.
       PLUS4U_TEST_SKIP_NETWORK: ${{ matrix.store != 'secret-tool' && '1' || '' }}
       PYTHONUNBUFFERED: "1"
     steps:

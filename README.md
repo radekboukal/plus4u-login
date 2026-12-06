@@ -65,6 +65,10 @@ const token = execFileSync("python3", ["-I", "plus4u_login.py", "token"], {
 refuses a terminal or a file and exits with code 2, so the token never lands on
 screen, in scrollback, in a terminal log or in a stray file.
 
+Stdout holds nothing but the token. If the process has no stderr (for example
+`2>&-`), the messages are dropped instead of going to stdout. Do not merge stderr
+into stdout (`2>&1`): the messages would then end up in front of the token.
+
 ### From Python: import it
 
 ```python
@@ -82,7 +86,8 @@ get_token(force=False, use_cache=True, open_browser=True, timeout_s=300) -> str
   blocks for up to `timeout_s` seconds. Keep that in mind for GUI applications
   and services.
 - It also works in a process without stdout and stderr, such as `pythonw.exe`
-  or a service. The messages are then lost, including the sign-in URL.
+  or a service. The messages are then lost, including the sign-in URL; they are
+  never written to stdout instead.
 - It returns only the token. For the identity and the expiry, run `status`.
 
 ### Using the token
@@ -168,7 +173,10 @@ you change either one, the old cached token is ignored and the tool signs in aga
   logged, written to a file, put in argv or in the environment, and `status`
   never shows it.
 - The browser is started with its stdout and stderr on the null device, so it
-  can neither write into the token nor keep your application's pipes open.
+  can neither write into the token nor keep your application's pipes open. This
+  also holds when the process was started without stdin or stderr.
+- A token is accepted only as three base64url parts (`header.payload.signature`),
+  so nothing with white space or control characters reaches your application.
 - The callback listens only on loopback (IPv4 and IPv6, exclusive bind on
   Windows), with exact `state` matching, one-time use and no request logging.
 - The sign-in uses PKCE with S256 whenever the provider advertises it, as Plus4U
@@ -192,6 +200,12 @@ you change either one, the old cached token is ignored and the tool signs in aga
   as you can read the cached token: without a prompt on Windows and Linux; on
   macOS the keychain may ask first. Use `--no-cache` if that matters more than
   avoiding repeated browser sign-ins.
+- **Shared computers.** The sign-in URL, with its `state` and PKCE challenge, is
+  passed to the browser as a command-line argument, which other local users can
+  read on Linux and macOS. During your sign-in, such a user could complete a
+  sign-in of their own against your callback, and your application would then
+  hold a token of *their* identity. Check the `Signed in as ...` line, or
+  `status`, when you share the machine with people you do not trust.
 - **Your application is responsible for the token once it has it.** Do not log
   it or pass it on the command line of other programs.
 
@@ -289,16 +303,22 @@ This is the standard OpenID Connect authorization code flow with a loopback redi
    - If the provider redirects back with `error`, `error_description` or
      `uuAppErrorMap`, the tool reports that reason and stops.
 3. **Browser.** It prints the authorization URL to stderr and opens it in the
-   default browser, with the browser's stdout and stderr on the null device. If
+   default browser, with the browser's stdout and stderr on the null device. The
+   parameters are appended correctly even if the provider's authorization
+   endpoint already has a query. If
    the provider lists `S256` in `code_challenge_methods_supported`, the URL
    carries a PKCE `code_challenge`: the SHA-256 hash of a fresh random
    `code_verifier` that never leaves this process until the token exchange. On
    Linux without `DISPLAY` or `WAYLAND_DISPLAY`, for example over SSH, it does not
    open a browser, and you open the printed URL yourself. You sign in on the
    Plus4U page, including any second factor. The tool never sees your password.
+   It waits for the callback in short steps, so that Ctrl+C can cancel the sign-in
+   promptly, also on Windows with an older Python.
 4. **Token exchange.** It posts the code, with the PKCE `code_verifier` when one
    was used, to the token endpoint and uses `id_token`, or `access_token` if
    there is no `id_token`.
+   - The token must have the form of a JWT: three base64url parts separated by
+     dots. Anything else is refused.
    - It decodes the JWT payload to read `uuidentity` and `exp`. The signature is
      not verified, because the token comes straight from the provider's token
      endpoint over HTTPS.
@@ -325,7 +345,7 @@ Otherwise the tool signs in again and overwrites it.
 
 | OS | Secret store | How the tool talks to it |
 |---|---|---|
-| Windows | Credential Manager, generic credential `plus4u-login/token`, encrypted with DPAPI for your user, kept on this computer (does not roam) | Win32 `CredReadW` / `CredWriteW` / `CredDeleteW` via `ctypes`. A credential holds at most 2560 bytes, so a longer value is split into `plus4u-login/token/1..N` (at most 64 parts), and the main entry then holds `{"chunks": N}`. |
+| Windows | Credential Manager, generic credential `plus4u-login/token`, encrypted with DPAPI for your user, kept on this computer (does not roam) | Win32 `CredReadW` / `CredWriteW` / `CredDeleteW` via `ctypes`. A credential holds at most 2560 bytes, so a longer value is split into `plus4u-login/token/1..N` (at most 64 parts), and the main entry then holds `{"chunks": N, "sha256": "<digest of the value>"}`. Parts that do not match the digest count as "no cached token": that happens when another process is replacing the token at that moment. |
 | macOS | Login keychain, generic password (service `plus4u-login`, account `token`) | `Security.framework` via `ctypes` (`SecKeychainFindGenericPassword`, `SecKeychainAddGenericPassword` and related functions). Writes and deletes look the item up without decrypting it, so they do not trigger a keychain prompt. |
 | Linux | Secret Service (GNOME Keyring, KWallet) | The `secret-tool` command from libsecret. The secret travels only over stdin/stdout, never in command-line arguments. Each call times out after 120 s, which leaves time to answer an unlock prompt. |
 | Linux without `secret-tool` | none | No cache, with a warning on stderr. Every call signs in. |
@@ -369,23 +389,24 @@ python3 -I -m unittest discover -s tests -v
 
 | Area | What is tested |
 |---|---|
-| Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index, a lost index, a corrupt entry and characters that take two UTF-16 units. |
-| Cache | Reuse, provider and client binding, the 5-minute rule, and corrupt, tampered or deeply nested entries. |
-| Sign-in | The authorization request, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
-| CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr. |
+| Secret store | Roundtrip, large values, overwrite, delete. On Windows also chunking and cleanup, a tampered chunk index, a lost index, parts that do not belong to the index, a corrupt entry and characters that take two UTF-16 units. |
+| Cache | Reuse, provider and client binding, the 5-minute rule, corrupt, tampered or deeply nested entries, the shape of a token, and a store that refuses to read and write. |
+| Sign-in | The authorization request, an authorization endpoint that already has a query, waiting in short steps, PKCE with S256 and a fresh verifier each time, no PKCE without provider support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
+| CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr, and one where only stdin, stdout or stderr is missing. |
 | Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
 | Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, another port when `::1` is taken, IPv4 alone, bad state, path and code, an idle preconnect, replay, provider errors, a browser that hangs up before the reply, no Python version in the reply. |
-| HTTP | Redirects refused, connection errors, HTTP errors, HTTPS only, error summaries, Plus4U discovery. |
+| HTTP | Redirects refused, connection errors, HTTP errors, responses that are not a JSON object, HTTPS only, error summaries, Plus4U discovery. |
 
 ### Continuous integration
 
 [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs on GitHub
 Actions for every pull request and every push to `main`. A lint job checks the
-code with `ruff`, and four jobs run the suite:
+code with `ruff`, and five jobs run the suite:
 
 | Job | Runner | Secret store under test |
 |---|---|---|
 | Windows, Credential Manager | `windows-latest`, Python 3.14 | Credential Manager |
+| Windows, Credential Manager, Python 3.8 | `windows-latest`, Python 3.8 | Credential Manager, on the minimum Python version |
 | macOS, Keychain | `macos-latest`, Python 3.13 | A temporary, unlocked keychain set as the default, so no dialog can block |
 | Linux, Secret Service | `ubuntu-latest`, Python 3.13 | `gnome-keyring` in a `dbus-run-session`, unlocked from stdin |
 | Linux, no secret store, Python 3.8 | `ubuntu-22.04`, Python 3.8 | None: checks the no-cache fallback and the minimum Python version |
@@ -399,7 +420,7 @@ by hand once per OS: `token` through a pipe, a second call without a browser,
 
 ## Platform status
 
-All four CI test jobs pass on `main`. The whole suite runs in well under a minute on every OS.
+All CI test jobs pass on `main`. The whole suite runs in well under a minute on every OS.
 On each OS, the secret store tests run against the real store, not a mock.
 
 | OS | Automated tests | Real sign-in with a Plus4U account |
@@ -412,6 +433,9 @@ On each OS, the secret store tests run against the real store, not a mock.
 
 - **No refresh.** A token lives about an hour. After that, the next call opens the
   browser again.
+- **No lock between processes.** Two calls that start at the same time, with no
+  usable token cached, each open the browser. Run one call and let the others
+  wait for it.
 - **macOS keychain prompt.** After a Python upgrade, or when another interpreter
   is used, macOS asks whether to allow access to the cached item. The call waits
   until you answer.

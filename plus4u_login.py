@@ -24,10 +24,11 @@ Commands:
     token  [--force] [--no-cache] [--no-browser] [--timeout SECONDS]
     status
     logout
+    --version
 """
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import argparse
 import base64
@@ -38,6 +39,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -46,6 +48,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,7 +84,14 @@ class LoginError(Exception):
 
 
 def eprint(*args: object) -> None:
-    print(*args, file=sys.stderr)
+    """Messages go to stderr or nowhere. print(file=None) would write them to stdout, which
+    may be the token pipe; and a stderr whose reader went away must not stop the sign-in."""
+    if sys.stderr is None:
+        return
+    try:
+        print(*args, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
 
 
 def printable(text: str, limit: int = 300) -> str:
@@ -122,7 +132,9 @@ class WindowsStore:
     """Generic credentials in Windows Credential Manager (DPAPI-encrypted per user).
 
     A credential holds at most 2560 bytes of UTF-16, so a longer value is split into
-    "<service>/<account>/1..N" and the main entry holds {"chunks": N}."""
+    "<service>/<account>/1..N" and the main entry holds {"chunks": N, "sha256": "<of the value>"}.
+    The digest ties the parts to their index: writing is not atomic, so a reader may meet
+    the index of one value and parts of another while a second process replaces the token."""
 
     name = "Windows Credential Manager"
     LIMIT_BYTES = 2560
@@ -181,6 +193,10 @@ class WindowsStore:
         chunks = index.get("chunks") if index else None
         return chunks if type(chunks) is int and 0 < chunks <= self.MAX_CHUNKS else 0
 
+    @staticmethod
+    def _digest(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
     @classmethod
     def _split(cls, value: str) -> list[str]:
         """Parts of at most CHUNK_UNITS UTF-16 code units. A character outside the Basic
@@ -201,7 +217,10 @@ class WindowsStore:
         if not count:
             return raw
         parts = [self._read(self._target(i)) for i in range(1, count + 1)]
-        return None if any(p is None for p in parts) else "".join(parts)
+        if any(p is None for p in parts):
+            return None
+        value = "".join(parts)
+        return value if _json_dict(raw).get("sha256") == self._digest(value) else None
 
     def write(self, value: str) -> None:
         if len(value.encode("utf-16-le")) <= self.LIMIT_BYTES:
@@ -214,7 +233,7 @@ class WindowsStore:
             new = len(parts)
             for i, part in enumerate(parts, 1):
                 self._write(self._target(i), part)
-            self._write(self._target(), json.dumps({"chunks": new}))
+            self._write(self._target(), json.dumps({"chunks": new, "sha256": self._digest(value)}))
         self._delete_chunks(new + 1)
 
     def delete(self) -> None:
@@ -365,10 +384,16 @@ def iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# header.payload.signature in base64url without padding (RFC 7515); the signature may be empty.
+# Nothing else may reach the caller's pipe: no white space, no control characters.
+_JWT = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]*")
+
+
 def jwt_claims(token: str) -> dict:
-    parts = token.split(".")
+    match = _JWT.fullmatch(token)
     try:
-        claims = _json_dict(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))) if len(parts) == 3 else None
+        payload = match.group(1) if match else ""
+        claims = _json_dict(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))) if match else None
     except ValueError:
         claims = None
     if claims is None:
@@ -590,22 +615,29 @@ def _open_browser_quietly(url: str) -> None:
             stream.flush()
         except (AttributeError, OSError, ValueError):  # None, a closed descriptor, a closed file
             pass
-    saved = []  # (descriptor, its copy) for each standard descriptor that exists
-    for fd in (1, 2):
-        try:
-            saved.append((fd, os.dup(fd)))
-        except OSError:
-            pass  # no such descriptor: nothing to protect
-    devnull = os.open(os.devnull, os.O_WRONLY)
+    # A new descriptor takes the lowest free number. Missing standard descriptors are therefore
+    # filled with the null device first: a copy of the token pipe made below would otherwise
+    # become descriptor 0 or 2, which the browser inherits.
+    opened = [os.open(os.devnull, os.O_RDWR)]
+    saved = []  # (descriptor, its copy) for each standard output descriptor of the caller
     try:
+        while opened[-1] <= 2:
+            opened.append(os.open(os.devnull, os.O_RDWR))
+        for fd in (1, 2):
+            if fd not in opened:
+                try:
+                    saved.append((fd, os.dup(fd)))
+                except OSError:
+                    pass  # a descriptor without a usable handle (Windows): nothing to protect
         for fd, _copy in saved:
-            os.dup2(devnull, fd)
+            os.dup2(opened[-1], fd)
         webbrowser.open(url)
     finally:
         for fd, copy in saved:
             os.dup2(copy, fd)
             os.close(copy)
-        os.close(devnull)
+        for fd in opened:
+            os.close(fd)
 
 
 def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
@@ -629,13 +661,18 @@ def browser_login(open_browser: bool = True, timeout_s: int = 300) -> dict:
             digest = hashlib.sha256(verifier.encode("ascii")).digest()
             query["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
             query["code_challenge_method"] = "S256"
-        auth_url = meta["authorization_endpoint"] + "?" + urllib.parse.urlencode(query)
+        endpoint = meta["authorization_endpoint"]  # may already carry a query (RFC 6749, 3.1)
+        auth_url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode(query)
         eprint("Sign in to Plus4U in the browser. If no browser opened, open this URL:")
         eprint(auth_url)
         if open_browser and _has_gui():
             _open_browser_quietly(auth_url)
-        if not cb.done.wait(timeout_s):
-            raise LoginError("Browser login timed out")
+        # Short steps keep Ctrl+C responsive: on Windows, older Python versions cannot
+        # interrupt one long wait on a lock.
+        deadline = time.monotonic() + timeout_s
+        while not cb.done.wait(min(0.2, max(0.0, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline:
+                raise LoginError("Browser login timed out")
         if cb.error or not cb.code:
             raise LoginError(cb.error or "No authorization code received")
         code = cb.code
@@ -710,7 +747,7 @@ def get_token(force: bool = False, use_cache: bool = True, open_browser: bool = 
 def _stdout_is_pipe() -> bool:
     try:
         mode = os.fstat(sys.stdout.fileno()).st_mode
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):  # no stdout at all (None), or one without a descriptor
         return False
     return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)  # Node.js uses sockets for child stdio on Unix
 

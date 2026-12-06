@@ -110,6 +110,54 @@ class PlatformTests(unittest.TestCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(p.returncode, 0)
 
+    def test_stdout_holds_only_the_token_when_a_standard_stream_is_missing(self):
+        # e.g. `python plus4u_login.py token 2>&-` or `<&-`: Python sets the stream to None and
+        # the descriptor is free, so the next os.dup() or os.open() lands on it.
+        code = (
+            "import os, sys\n"
+            "from datetime import datetime, timedelta, timezone\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import plus4u_login as m\n"
+            "missing = int(sys.argv[2])\n"
+            "os.close(missing)\n"
+            "if missing == 0:\n"
+            "    sys.stdin = None\n"
+            "else:\n"
+            "    sys.stderr = None\n"
+            "def fake_browser(_url):\n"
+            "    for fd in (0, 1, 2):  # what a browser that inherits the descriptors could write\n"
+            "        try:\n"
+            "            os.write(fd, b'JUNK')\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "m.webbrowser.open = fake_browser\n"
+            "def fake_login(open_browser=True, timeout_s=300):\n"
+            "    m.eprint('MESSAGE')\n"
+            "    m._open_browser_quietly('https://example.invalid/')\n"
+            "    m.eprint('MESSAGE')\n"
+            "    expiry = datetime.now(timezone.utc) + timedelta(hours=1)\n"
+            "    return {'token': 'HEADER.PAYLOAD.SIG', 'expiresAt': expiry}\n"
+            "m.browser_login = fake_login\n"
+            "os._exit(m.main(['token', '--no-cache']))\n")
+        for missing in (0, 2):
+            with self.subTest(missing_descriptor=missing):
+                p = subprocess.run([sys.executable, "-I", "-B", "-c", code, ROOT, str(missing)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                self.assertEqual((p.returncode, p.stdout), (0, b"HEADER.PAYLOAD.SIG"))
+
+    def test_messages_are_dropped_without_stderr(self):
+        # print(file=None) would write to stdout, which may be the token pipe.
+        out = io.StringIO()
+        with mock.patch.object(sys, "stderr", None), mock.patch.object(sys, "stdout", out):
+            m.eprint("MESSAGE")
+        self.assertEqual(out.getvalue(), "")
+
+    def test_messages_to_a_closed_stderr_do_not_stop_the_sign_in(self):
+        closed = io.StringIO()
+        closed.close()
+        with mock.patch.object(sys, "stderr", closed):
+            m.eprint("MESSAGE")  # the reader of stderr went away: no ValueError, no OSError
+
 
 class TokenHelperTests(unittest.TestCase):
     def test_deeply_nested_json_counts_as_no_value(self):
@@ -118,6 +166,15 @@ class TokenHelperTests(unittest.TestCase):
     def test_malformed_jwt_is_rejected(self):
         payload = base64.urlsafe_b64encode(b"[1]").decode()
         for token in ("only.two", "a.!.c", f"a.{payload}.c", "a.éééé.c"):
+            with self.subTest(token=token), self.assertRaises(m.LoginError):
+                m.jwt_claims(token)
+
+    def test_token_must_consist_of_three_base64url_parts(self):
+        payload = base64.urlsafe_b64encode(b'{"exp": 1}').rstrip(b"=").decode()
+        self.assertEqual(m.jwt_claims(f"h.{payload}.s"), {"exp": 1})
+        self.assertEqual(m.jwt_claims(f"h.{payload}."), {"exp": 1})  # an unsigned token has an empty signature
+        for token in (f"h\nINJECTED.{payload}.s", f"h.{payload}.s\n", f"h.{payload}.s x", f" h.{payload}.s",
+                      f"h.{payload}=.s", f"h.{payload}.\x1b[31m", f".{payload}.s"):
             with self.subTest(token=token), self.assertRaises(m.LoginError):
                 m.jwt_claims(token)
 
@@ -197,6 +254,18 @@ class WindowsStoreTests(unittest.TestCase):
         self.assertTrue(m._advapi32.CredWriteW(m.ctypes.byref(cred), 0))
         self.assertIsNone(STORE.read())
 
+    def test_parts_of_two_different_values_read_as_missing(self):
+        # Another process replacing a token of the same length: the reader sees the index of one
+        # value and a part of the other. Without a check the mix would pass as a cached token.
+        STORE.write("a" * 4000)
+        STORE._write(STORE._target(2), "b" * len(STORE._read(STORE._target(2))))
+        self.assertIsNone(STORE.read())
+
+    def test_chunk_index_without_a_digest_reads_as_missing(self):
+        STORE.write("a" * 4000)
+        STORE._write(STORE._target(), json.dumps({"chunks": STORE._chunk_count(STORE._read(STORE._target()))}))
+        self.assertIsNone(STORE.read())
+
 
 @needs_store
 class CacheTests(unittest.TestCase):
@@ -274,6 +343,22 @@ class GetTokenTests(unittest.TestCase):
             m.get_token()
         self.assertEqual(self.calls, 2)
 
+    def test_token_is_returned_when_the_store_refuses_to_read_and_write(self):
+        class LockedStore:
+            name = "Locked store"
+
+            def read(self):
+                raise OSError(errno.EACCES, "locked")
+
+            def write(self, _value):
+                raise OSError(errno.EACCES, "locked")
+        with mock.patch.object(m, "open_store", return_value=LockedStore()), mock.patch.object(m, "eprint") as eprint:
+            token = m.get_token()
+        self.assertEqual((token.count("."), self.calls), (2, 1))
+        text = " ".join(str(a) for call in eprint.call_args_list for a in call.args)
+        self.assertIn("cannot read the token cache (Locked store)", text)
+        self.assertIn("the token was not cached (Locked store)", text)
+
     def test_secret_tool_is_suggested_only_where_it_is_the_store(self):
         for uses_secret_tool in (True, False):
             with self.subTest(uses_secret_tool=uses_secret_tool), \
@@ -326,6 +411,13 @@ class CliTests(unittest.TestCase):
             self.assertEqual(f.read(), b"")
         self.assertEqual(p.returncode, 2)
         self.assertIn(b"must be a pipe", p.stderr)
+
+    def test_token_refuses_a_process_without_stdout(self):
+        # `>&-`, pythonw.exe: sys.stdout is None.
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(m, "eprint") as eprint, \
+                mock.patch.object(m, "get_token", side_effect=AssertionError("signed in")):
+            self.assertEqual(m.main(["token"]), 2)
+        self.assertIn("must be a pipe", eprint.call_args.args[0])
 
     def test_version_option_prints_the_version(self):
         self.assertRegex(m.__version__, r"^\d+\.\d+\.\d+$")
@@ -532,6 +624,13 @@ class BrowserLoginTests(unittest.TestCase):
         self.assertRegex(self.auth["redirect_uri"], r"^http://localhost:\d+$")
         self.assertRegex(self.auth["state"], r"^[0-9a-f]{32}$")
 
+    def test_authorization_endpoint_may_already_have_a_query(self):
+        self.meta["authorization_endpoint"] = "https://idp.example/auth?tenant=t1"
+        m.browser_login()
+        self.assertEqual(self.auth_endpoint, "https://idp.example/auth")
+        self.assertEqual((self.auth["tenant"], self.auth["client_id"], self.auth["response_type"]),
+                         ("t1", m.OIDC_CLIENT_ID, "code"))
+
     def test_code_is_exchanged_for_the_token(self):
         result = m.browser_login()
         url, body = self.token_request
@@ -631,6 +730,22 @@ class BrowserLoginTests(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", port))  # the callback server is gone: its port is free again
 
+    def test_sign_in_is_awaited_in_short_steps(self):
+        # One long wait on a lock cannot be interrupted by Ctrl+C on Windows with older Pythons.
+        self.callback = None
+        waits, real_wait = [], threading.Event.wait
+
+        def spy(event, timeout=None):
+            waits.append(timeout)
+            return real_wait(event, timeout)
+        with mock.patch.object(threading.Event, "wait", spy), self.assertRaisesRegex(m.LoginError, "timed out"):
+            m.browser_login(timeout_s=1)
+        steps = [w for w in waits if w is not None]
+        self.assertTrue(steps and max(steps) <= 0.25, steps)
+
+    def test_very_long_timeout_is_accepted(self):
+        m.browser_login(timeout_s=10 ** 20)
+
     def test_unusable_token_responses_are_rejected(self):
         for response, message in (({}, "no token"),
                                   ({"id_token": "opaque-token"}, "not a valid JWT"),
@@ -680,6 +795,12 @@ class HttpTests(unittest.TestCase):
             with self.assertRaises(m.LoginError) as ctx:
                 m.http_json("https://idp.example/token", {"code": "SECRET"})
         self.assertEqual(str(ctx.exception), "HTTP 400 from idp.example (invalid_grant)")
+
+    def test_response_that_is_not_a_json_object_becomes_login_error(self):
+        for body in (b"[1, 2]", b"<html>", b"\xff\xfe"):
+            with self.subTest(body=body), mock.patch.object(m._OPENER, "open", return_value=io.BytesIO(body)):
+                with self.assertRaisesRegex(m.LoginError, "Unexpected response from idp.example"):
+                    m.http_json("https://idp.example/token")
 
     def test_non_https_endpoint_refused(self):
         with self.assertRaises(m.LoginError):
