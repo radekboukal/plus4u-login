@@ -28,7 +28,7 @@ repository.
 | Runtime | Node.js 22.15 or newer | `tls.getCACertificates('system')` exists from 22.15. Node 20 is out of support. |
 | Module format | ES module, one file `nodejs/plus4u-login.mjs`, no top-level `await` | Node 22.12+ can then also `require()` it. |
 | Dependencies | **None.** Node.js standard library only; tests use `node:test` | Like the Python tool. |
-| Secret store | Windows: a Windows PowerShell 5.1 helper. macOS: `/usr/bin/security`, and `/usr/bin/osascript` for writes. Linux: `secret-tool` | Node has no FFI. These are the stores the Python tool uses. |
+| Secret store | Windows: a Windows PowerShell 5.1 helper. macOS: a JavaScript for Automation helper in `/usr/bin/osascript`. Linux: `secret-tool` | Node has no FFI. These are the stores the Python tool uses. |
 | Cache | **Shared with the Python tool:** the same entries, format and Windows lock | One sign-in serves both tools. |
 
 ### Consequences of the shared cache
@@ -218,37 +218,49 @@ told.
 - Without `LOCALAPPDATA` the store throws
   `LOCALAPPDATA is unavailable for the credential cache lock`, as in Python.
 
-#### macOS: `/usr/bin/security` and `/usr/bin/osascript`
+#### macOS: `/usr/bin/osascript`
 
-- **Read:** `security find-generic-password -s <service> -a <account> -w`. Exit 44
-  means not found. One trailing newline is removed.
-- **Write:** `osascript -l JavaScript -e <script> <service> <account>` with the
-  UTF-8 bytes of the value on stdin. The script (`KEYCHAIN_UPDATE_JXA`) reads stdin
-  into an `NSData` and calls `SecItemUpdate` with `kSecClassGenericPassword`,
-  the service and the account, changing only `kSecValueData`; it prints
-  `status <OSStatus>`. The value never becomes a string, an argument, an
-  environment variable or a file, so no length limit applies. The stored bytes
-  are those of the Python tool (`SecKeychainAddGenericPassword` /
-  `SecKeychainItemModifyAttributesAndData` with the UTF-8 value).
-- **Missing item:** on `errSecItemNotFound` (-25300),
-  `security add-generic-password -s <service> -a <account> -w ""` creates it
-  empty, so it trusts `/usr/bin/security` like the items of version 1.0.0 and
-  reads do not ask; exit 45 (another process created it) is fine. Then the
-  update runs again.
-- **Check:** any other status fails with `SecItemUpdate failed (OSStatus N)`.
-  The write is then read back and compared; a mismatch fails with a fixed
-  `Keychain write failed`. The helper's stderr never goes into a message.
+- **Helper:** every operation runs
+  `osascript -l JavaScript -e <script> <read|write|delete> <service> <account>`.
+  The script (`KEYCHAIN_JXA`, JavaScript for Automation) calls `SecItemCopyMatching`,
+  `SecItemUpdate`/`SecItemAdd` or `SecItemDelete` on the generic password and
+  prints `status <OSStatus>`. The attribute keys are given by value (`class`,
+  `genp`, `svce`, `acct`, `v_Data`, `r_Data`, `m_Limit`): the `kSec*`
+  constants reach JXA as opaque references that `SecItem*` refuses with
+  `errSecParam` (-50).
+- **One program:** items the Node tool creates trust `/usr/bin/osascript`, and
+  the Node tool reads them with the same program, so it never asks. Writing
+  with one program and reading with another made the keychain ask on every
+  read after a write, which CI showed for `osascript` writes and `security`
+  reads.
+- **Read:** `SecItemCopyMatching` with `r_Data` and `m_LimitOne`; the data
+  comes back as `status 0 <base64>` and is decoded as UTF-8. -25300
+  (`errSecItemNotFound`) is `null`; another status fails with
+  `Keychain read failed (OSStatus N)`.
+- **Write:** the UTF-8 bytes of the value on stdin. The script reads them into an
+  `NSData` and calls `SecItemUpdate` (data only); on -25300 it calls
+  `SecItemAdd`, and on -25299 (another process added it meanwhile)
+  `SecItemUpdate` again. The value never becomes an argument, an environment
+  variable or a file, so no length limit applies. The stored bytes are those of
+  the Python tool (`SecKeychainAddGenericPassword` /
+  `SecKeychainItemModifyAttributesAndData` with the UTF-8 value). A status
+  other than 0 fails with `Keychain write failed (OSStatus N)`; then the value
+  is read back and compared, and a mismatch fails with a fixed
+  `Keychain write failed`.
 - **Failed write:** the entry is deleted, so no older value (perhaps another
   identity's token) stays behind, and the error is reported.
-- **History:** version 1.0.0 wrote through `security -i` with
+- **Delete:** `SecItemDelete`; -25300 is fine.
+- The helper's stderr and unexpected output never go into a message; a helper
+  that exits non-zero fails with `osascript keychain helper exited with N`.
+- The service name must match `^[A-Za-z0-9._-]+$`.
+- Without `/usr/bin/osascript`, there is no store and the tool warns
+  `the OS secret store is not usable (osascript not found)`.
+- **History:** version 1.0.0 used `/usr/bin/security`: `find-generic-password -w`,
+  `delete-generic-password`, and writes through `security -i` with
   `add-generic-password -U ... -X <hex>` on stdin. `security -i` reads each
   line into a 4096-byte buffer and runs the rest as the next command, so values
-  over about 2000 bytes had to be refused and were not cached.
-- **Delete:** `security delete-generic-password -s <service> -a <account>`. Exit 44
-  is fine.
-- The service name must match `^[A-Za-z0-9._-]+$`.
-- Without `/usr/bin/security`, there is no store and the tool warns
-  `the OS secret store is not usable (security not found)`.
+  over about 2000 bytes had to be refused and were not cached. Items cached by
+  1.0.0 trust `/usr/bin/security`, so the first read by 1.0.1 asks once.
 
 #### Linux and other Unixes: `secret-tool`
 
@@ -264,7 +276,7 @@ there is no store, and `getToken` warns
   logs a Warning event 4104 with the helper script, but never the token. With
   AppLocker or WDAC (Constrained Language Mode) the Node tool has no cache.
 - macOS: an item created by the Python tool trusts the Python binary, and an
-  item created by the Node tool trusts `/usr/bin/security`. The first access
+  item created by the Node tool trusts `/usr/bin/osascript`. The first access
   from the other tool asks once.
 
 ### 4. Cache
@@ -367,10 +379,10 @@ mirrors the Python suite:
     - a writer waiting for a lock held by another process,
     - the helper script without double quotes or line breaks,
     - a lock path with non-ASCII characters.
-  - macOS, with fake `security` and `osascript` programs: a 100 kB value
-    whole on stdin and never in argv, a missing item created empty and then
-    updated, a failed or unchecked write deleting the entry, and helper output
-    never reaching an error message.
+  - macOS, with a fake `osascript`: a 100 kB value whole on stdin and never in
+    argv, the base64 read and a missing item, a failed or unchecked write
+    deleting the entry, a delete of a missing item, and helper output never
+    reaching an error message. Against the real keychain: a 20 000-byte value.
 - **Interoperability with Python** (when `PLUS4U_TEST_PYTHON` names a Python
   executable): a short and a chunk-sized token, written by Node and read by
   `plus4u_login.read_cache`, and the other way round.

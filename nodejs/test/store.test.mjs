@@ -36,8 +36,15 @@ describe("store", { skip: skipStore || (EXPECTED === "none" && "no store expecte
   });
 
   test("large value roundtrip", () => {
-    // Larger than a Windows credential and than a command line of "security -i".
-    const value = "x".repeat(20000);
+    // Larger than a Windows credential and than a command line of "security -i", which
+    // limited the macOS store of version 1.0.0 to about 2000 bytes.
+    const value = "x".repeat(5000);
+    store.write(value);
+    assert.equal(store.read(), value);
+  });
+
+  test("a 20 000-byte value roundtrips in the macOS keychain", { skip: process.platform !== "darwin" && "macOS only" }, () => {
+    const value = `{"token":"${"y".repeat(20000)}"}`;
     store.write(value);
     assert.equal(store.read(), value);
   });
