@@ -546,8 +546,17 @@ export function httpJson(url, body = null, { ca } = {}) {
       let size = 0;
       res.on("data", (chunk) => {
         size += chunk.length;
-        if (size > MAX_RESPONSE_BYTES) req.destroy(new LoginError(`Response from ${host} is too large`));
-        else chunks.push(chunk);
+        if (size > MAX_RESPONSE_BYTES) {
+          reject(new LoginError(`Response from ${host} is too large`));
+          req.destroy();
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      // A response cut off before its end (aborted socket) must settle too; settling is once only.
+      res.on("error", (err) => reject(new LoginError(`Cannot reach ${host}: ${printable(err.message || "connection closed")}`)));
+      res.on("close", () => {
+        if (!res.complete) reject(new LoginError(`Cannot reach ${host}: connection closed`));
       });
       res.on("end", () => {
         const raw = Buffer.concat(chunks);

@@ -30,6 +30,11 @@ describe("httpJson", () => {
         else if (req.url === "/array") send(200, "[1]");
         else if (req.url === "/html") send(200, "<html>");
         else if (req.url === "/huge") send(200, `{"a":"${"x".repeat(2 * 1024 * 1024)}"}`);
+        else if (req.url === "/cut") {
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": 1000 });
+          res.write("{\"a\"");
+          setTimeout(() => req.socket.destroy(), 20);
+        }
         else send(404, "{}");
       });
     });
@@ -76,6 +81,10 @@ describe("httpJson", () => {
 
   test("a response over 1 MiB is refused", async () => {
     await assert.rejects(httpJson(`${base}/huge`, null, opts()), /too large/);
+  });
+
+  test("a response cut off before its end is a connection error", { timeout: 5000 }, async () => {
+    await assert.rejects(httpJson(`${base}/cut`, null, opts()), (err) => err instanceof LoginError && /^Cannot reach 127\.0\.0\.1:\d+: /.test(err.message));
   });
 
   test("an untrusted certificate is a connection error", async () => {
