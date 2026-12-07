@@ -1,0 +1,19 @@
+{
+  "name": "plus4u-login-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Interactive Plus4U login that hands a token to your application (Node.js variant).",
+  "type": "module",
+  "main": "plus4u-login.mjs",
+  "exports": "./plus4u-login.mjs",
+  "bin": {
+    "plus4u-login-node": "plus4u-login.mjs"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "lint": "node --check plus4u-login.mjs"
+  }
+}
