@@ -8,6 +8,12 @@
 import { eprint, openBrowserQuietly, runCli } from "../plus4u-login.mjs";
 import { makeJwt } from "./helpers.mjs";
 
+// Never fall back to the real shared cache entry "plus4u-login".
+if (!process.env.PLUS4U_LOGIN_TEST_SERVICE?.startsWith("plus4u-login-test-")) {
+  eprint("driver.mjs needs PLUS4U_LOGIN_TEST_SERVICE starting with plus4u-login-test-");
+  process.exit(2);
+}
+
 const [mode, ...args] = process.argv.slice(2);
 const JUNK = "console.log('JUNK OUT'); console.error('JUNK ERR');"
   + " require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit' });";

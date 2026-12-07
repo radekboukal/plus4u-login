@@ -93,6 +93,7 @@ describe("CLI", () => {
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, JWT_RE);
     assert.match(result.stderr, /FAKE-LOGIN/);
+    assert.ok(!result.stderr.includes(result.stdout.trim()), "the token leaked to stderr");
   });
 
   test("a launcher never touches the caller's pipes", async () => {
@@ -161,6 +162,7 @@ describe("CLI", () => {
     assert.equal(JSON.parse(empty.stdout).authenticated, false);
     const signIn = await runNode([DRIVER, "plain", "token"], { env });
     assert.equal(signIn.code, 0, signIn.stderr);
+    assert.ok(!signIn.stderr.includes(signIn.stdout.trim()), "the token leaked to stderr");
     const status = await runNode([DRIVER, "plain", "status"], { env });
     assert.equal(status.code, 0);
     const info = JSON.parse(status.stdout);
@@ -172,6 +174,7 @@ describe("CLI", () => {
     const cached = await runNode([DRIVER, "plain", "token"], { env });
     assert.equal(cached.stdout, signIn.stdout);
     assert.doesNotMatch(cached.stderr, /FAKE-LOGIN/);
+    assert.ok(!cached.stderr.includes(cached.stdout.trim()), "the token leaked to stderr");
     const logout = await runNode([DRIVER, "plain", "logout"], { env });
     assert.equal(logout.code, 0);
     assert.match(logout.stderr, /Cached token removed/);
