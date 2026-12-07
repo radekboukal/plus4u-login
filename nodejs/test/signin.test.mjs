@@ -55,6 +55,8 @@ test("browser commands per platform", () => {
   const url = "https://idp.example/authorize?a=1&b=2";
   assert.deepEqual(browserCommand(url, "win32", { SystemRoot: "D:\\Win" }),
     ["D:\\Win\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", url]]);
+  assert.deepEqual(browserCommand(url, "win32", {}),
+    ["C:\\Windows\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", url]]);
   assert.deepEqual(browserCommand(url, "darwin", {}), ["/usr/bin/open", [url]]);
   assert.deepEqual(browserCommand(url, "linux", { DISPLAY: ":0" }), ["xdg-open", [url]]);
   assert.deepEqual(browserCommand(url, "linux", { WAYLAND_DISPLAY: "wayland-0" }), ["xdg-open", [url]]);

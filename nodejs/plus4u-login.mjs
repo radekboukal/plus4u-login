@@ -714,7 +714,7 @@ export function stopCallback(servers) {
  *  be opened inside a graphical session. */
 export function browserCommand(url, platform = process.platform, env = process.env) {
   if (platform === "win32") {
-    return [path.win32.join(env.SystemRoot || "C:\Windows", "System32", "rundll32.exe"), ["url.dll,FileProtocolHandler", url]];
+    return [path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "rundll32.exe"), ["url.dll,FileProtocolHandler", url]];
   }
   if (platform === "darwin") return ["/usr/bin/open", [url]];
   if (!(env.DISPLAY || env.WAYLAND_DISPLAY)) return null;
