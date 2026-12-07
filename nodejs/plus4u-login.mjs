@@ -354,24 +354,55 @@ export class WindowsStore {
 
 const SAFE_SERVICE = /^[A-Za-z0-9._-]+$/;
 
-// "security -i" reads each command line into a 4096-byte buffer: readline stops after 4095
-// characters and the rest would run as the next command. A line (with its newline) of this
-// many bytes or more is therefore refused.
-const SECURITY_LINE_LIMIT = 4095;
+const ERR_SEC_ITEM_NOT_FOUND = -25300;
 
-/** Generic password in the user's default keychain through /usr/bin/security. The value
- *  goes in as hex on the stdin of "security -i", never in argv. */
+/** JavaScript for Automation run by /usr/bin/osascript: replaces the data of the generic
+ *  password with service argv[0] and account argv[1] by the bytes on stdin, through
+ *  SecItemUpdate in Security.framework, and prints the OSStatus. The bytes stay an NSData
+ *  from stdin to the keychain: never a string, an argument, an environment variable or a
+ *  file, so no length limit applies and no error message can contain them. Only the data
+ *  changes: the item keeps its access list and the applications it trusts. */
+export const KEYCHAIN_UPDATE_JXA = [
+  "ObjC.import('Foundation'); ObjC.import('Security');",
+  "function run(argv) {",
+  "  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;",
+  "  var query = $.NSMutableDictionary.alloc.init;",
+  "  query.setObjectForKey($.kSecClassGenericPassword, $.kSecClass);",
+  "  query.setObjectForKey($(argv[0]), $.kSecAttrService);",
+  "  query.setObjectForKey($(argv[1]), $.kSecAttrAccount);",
+  "  var change = $.NSMutableDictionary.alloc.init;",
+  "  change.setObjectForKey(data, $.kSecValueData);",
+  "  return 'status ' + $.SecItemUpdate(query, change);",
+  "}",
+].join("\n");
+
+/** Generic password in the user's default keychain, stored as the UTF-8 bytes of the value
+ *  as plus4u_login.py stores it. Read and delete go through /usr/bin/security. A write
+ *  replaces the data through KEYCHAIN_UPDATE_JXA with the value on stdin; a missing item
+ *  is first created empty by /usr/bin/security, so it trusts that program, as before, and
+ *  reads do not ask. The value is never in argv. */
 export class MacKeychainStore {
-  constructor(service, exe = "/usr/bin/security") {
-    // The name is part of the command line that "security -i" reads.
+  constructor(service, exe = "/usr/bin/security", osascript = "/usr/bin/osascript") {
     if (!SAFE_SERVICE.test(service)) throw new Error(`unsafe keychain service name: ${printable(service)}`);
     this.name = "macOS Keychain";
     this.service = service;
     this.exe = exe;
+    this.osascript = osascript;
   }
 
   #run(args, input = "") {
     return runChild(this.exe, args, input, `security ${args[0]}`);
+  }
+
+  /** The OSStatus of SecItemUpdate. The helper's stderr never goes into a message: it is
+   *  not supposed to hold the value, but nothing here depends on that. */
+  #update(value) {
+    const result = runChild(this.osascript, ["-l", "JavaScript", "-e", KEYCHAIN_UPDATE_JXA, this.service, ACCOUNT],
+      value, "osascript keychain helper");
+    if (result.status !== 0) throw new Error(`osascript keychain helper exited with ${result.status ?? result.signal}`);
+    const match = /^status (-?\d+)\n?$/.exec(result.stdout);
+    if (!match) throw new Error("osascript keychain helper returned unexpected output");
+    return Number(match[1]);
   }
 
   read() {
@@ -382,16 +413,28 @@ export class MacKeychainStore {
   }
 
   write(value) {
-    const hex = Buffer.from(value, "utf8").toString("hex");
-    const line = `add-generic-password -U -s ${this.service} -a ${ACCOUNT} -X ${hex}\n`;
-    // A longer line would be cut and its rest run as another command, and -U could then
-    // overwrite the shared entry with a truncated value.
-    const bytes = Buffer.byteLength(line, "utf8");
-    if (bytes >= SECURITY_LINE_LIMIT) throw new Error(`value too long for security -i (${bytes} bytes)`);
-    this.#run(["-i"], line);
-    // "security -i" does not report a failed command in its exit code: read it back. Its
-    // stderr may echo the command line, so it never goes into a message.
-    if (this.read() !== value) throw new Error("Keychain write failed");
+    try {
+      let status = this.#update(value);
+      if (status === ERR_SEC_ITEM_NOT_FOUND) {
+        // Empty, so nothing secret is in argv. Exit 45 (errSecDuplicateItem): another
+        // process created it in the meantime, and the update below overwrites it.
+        const added = this.#run(["add-generic-password", "-s", this.service, "-a", ACCOUNT, "-w", ""]);
+        if (added.status !== 0 && added.status !== 45) {
+          throw new Error(`security add-generic-password failed: ${printable(added.stderr) || "no detail"}`);
+        }
+        status = this.#update(value);
+      }
+      if (status !== 0) throw new Error(`SecItemUpdate failed (OSStatus ${status})`);
+      if (this.read() !== value) throw new Error("Keychain write failed");
+    } catch (err) {
+      // An older value must not stay: it may hold the token of another identity.
+      try {
+        this.delete();
+      } catch {
+        // the write error is the one to report
+      }
+      throw err;
+    }
   }
 
   delete() {

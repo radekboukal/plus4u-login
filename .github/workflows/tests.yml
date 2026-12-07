@@ -124,12 +124,13 @@ jobs:
             node: "22.15.0"
             store: windows
             interop: false
-          # No interop on macOS: the keychain would ask before one tool reads the other's item.
+          # The interop tests create each shared item with access for any application,
+          # so the keychain never asks across tools.
           - name: macOS, Keychain
             os: macos-latest
             node: "24"
             store: macos
-            interop: false
+            interop: true
           - name: Linux, Secret Service
             os: ubuntu-latest
             node: "24"

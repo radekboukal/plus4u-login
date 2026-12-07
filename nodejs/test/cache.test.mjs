@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { after, describe, test } from "node:test";
-import { CONFIG, asciiJson, openStore, readCache, writeCache } from "../plus4u-login.mjs";
+import { ACCOUNT, CONFIG, asciiJson, openStore, readCache, writeCache } from "../plus4u-login.mjs";
 import { REPO_ROOT, makeJwt, memoryStore, run, testService } from "./helpers.mjs";
 
 const TOKEN = makeJwt({ uuidentity: "1-2345-1" });
@@ -94,14 +95,27 @@ describe("interoperability with plus4u_login.py", { skip: !PYTHON && "PLUS4U_TES
   const python = (...args) => run(PYTHON, ["-I", "-c", PY_SCRIPT, REPO_ROOT, service, ...args]);
   const tokens = {
     short: makeJwt({ uuidentity: "1-2345-1" }),
-    // Longer than 1280 characters: split into chunks on Windows.
+    // Longer than 1280 characters: split into chunks on Windows. Also longer than one
+    // command line of "security -i" (4095 bytes), which once limited the macOS store.
     chunked: makeJwt({ uuidentity: "1-2345-1", pad: "x".repeat(3000) }),
+  };
+
+  // On macOS the keychain asks before one tool reads an item that the other tool created,
+  // and in CI nobody answers. So the item is first created empty, with access for any
+  // application; each tool then only replaces its data, as with an existing item.
+  const fresh = () => {
+    store.delete();
+    if (process.platform !== "darwin") return;
+    const result = spawnSync("/usr/bin/security", ["add-generic-password", "-A", "-s", service, "-a", ACCOUNT, "-w", ""],
+      { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
   };
 
   after(() => { try { store?.delete(); } catch { /* best effort */ } });
 
   for (const [kind, token] of Object.entries(tokens)) {
     test(`Python reads a ${kind} token that Node cached`, async () => {
+      fresh();
       writeCache(store, token, inMinutes(60));
       const result = await python("read");
       assert.equal(result.code, 0, result.stderr);
@@ -109,7 +123,7 @@ describe("interoperability with plus4u_login.py", { skip: !PYTHON && "PLUS4U_TES
     });
 
     test(`Node reads a ${kind} token that Python cached`, async () => {
-      store.delete();
+      fresh();
       const result = await python("write", token);
       assert.equal(result.code, 0, result.stderr);
       assert.equal(readCache(store)?.token, token);
