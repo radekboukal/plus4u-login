@@ -275,9 +275,11 @@ there is no store, and `getToken` warns
 - Windows: every cache access starts a PowerShell process, about 0.5 s. Each run
   logs a Warning event 4104 with the helper script, but never the token. With
   AppLocker or WDAC (Constrained Language Mode) the Node tool has no cache.
-- macOS: an item created by the Python tool trusts the Python binary, and an
-  item created by the Node tool trusts `/usr/bin/osascript`. The first access
-  from the other tool asks once.
+- macOS: an item trusts the program that wrote it last: the Python binary for
+  the Python tool, `/usr/bin/osascript` for the Node tool. A read by the other
+  tool asks first, so with both tools in use the keychain can ask after each
+  new sign-in. CI showed this for items created with access for any
+  application, with open partition lists and with both programs trusted.
 
 ### 4. Cache
 
@@ -385,7 +387,14 @@ mirrors the Python suite:
     reaching an error message. Against the real keychain: a 20 000-byte value.
 - **Interoperability with Python** (when `PLUS4U_TEST_PYTHON` names a Python
   executable): a short and a chunk-sized token, written by Node and read by
-  `plus4u_login.read_cache`, and the other way round.
+  `plus4u_login.read_cache`, and the other way round. On macOS the keychain
+  asks before one tool reads an item the other tool wrote last, and in CI
+  nobody can answer: there each tool caches the token in its own item through
+  the real keychain, reads it back with its own code, and the other tool parses
+  the exact bytes (Python's `read_cache` over the bytes Node stored, Node's
+  `readCache` over the bytes the Keychain API returns to Python). The direct
+  cross-tool reads run on macOS only with `PLUS4U_TEST_KEYCHAIN_DIALOGS` set,
+  when a person answers the dialogs.
 - **Cache, getToken, CLI, callback, sign-in, HTTP, network:** as in revision 1:
   - a fake provider through `deps.httpJson`,
   - a fake browser that makes a real request to the real callback,
@@ -404,7 +413,7 @@ A `node` job matrix in `.github/workflows/tests.yml`, actions pinned by commit:
 |---|---|---|---|---|
 | Windows | windows-latest | 24 | windows | yes |
 | Windows, minimum Node | windows-latest | 22.15.0 | windows | no |
-| macOS | macos-latest | 24 | macos (temporary keychain) | yes: each shared item is created first with access for any application, so no dialog can block |
+| macOS | macos-latest | 24 | macos (temporary keychain) | yes, on the stored bytes: a direct cross-tool read would wait for a keychain dialog |
 | Linux | ubuntu-latest | 24 | secret-tool (gnome-keyring under `dbus-run-session`) | yes |
 | Linux, no store, minimum Node | ubuntu-22.04 | 22.15.0 | none | no |
 

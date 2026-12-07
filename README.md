@@ -354,7 +354,7 @@ the mandatory PKCE and ID token expiry checks were applied.
 The Node.js variant in `nodejs/` reads and writes the same entry, in the same
 format and, on Windows, under the same lock. A change to the format, the chunk
 layout or the lock must be made in both tools in the same release. On macOS the
-keychain may ask once when one tool first reads an item the other tool wrote.
+keychain asks when one tool reads an item that the other tool wrote last.
 
 A current-format cached token is used only if all three hold:
 - it was cached for the current provider and client;

@@ -124,8 +124,8 @@ jobs:
             node: "22.15.0"
             store: windows
             interop: false
-          # The interop tests create each shared item with access for any application,
-          # so the keychain never asks across tools.
+          # On macOS the interop tests compare the bytes each tool stores: a read across
+          # tools would wait for a keychain dialog.
           - name: macOS, Keychain
             os: macos-latest
             node: "24"

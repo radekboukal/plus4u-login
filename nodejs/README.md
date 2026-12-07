@@ -15,7 +15,7 @@ commands, options, exit codes and configuration. The differences are listed in
 | OS | Node.js | Secret store (for the cache) | Notes |
 |---|---|---|---|
 | Windows | 22.15+ | Credential Manager, through the built-in Windows PowerShell 5.1 | Without PowerShell in Full Language Mode (AppLocker, WDAC), the tool works but signs in on every call. |
-| macOS | 22.15+ | Keychain, through a JavaScript for Automation helper in `/usr/bin/osascript` | The keychain may ask before one tool reads an item the other tool wrote, and once after an upgrade from 1.0.0. |
+| macOS | 22.15+ | Keychain, through a JavaScript for Automation helper in `/usr/bin/osascript` | The keychain asks before one tool reads an item the other tool wrote last, and once after an upgrade from 1.0.0. |
 | Linux | 22.15+ | Secret Service through `secret-tool` (`apt install libsecret-tools` or `dnf install libsecret`) | Needs a desktop session (D-Bus). Without `secret-tool` it works, but signs in on every call. |
 
 Nothing needs to be installed: there is no `npm install` step.
@@ -108,7 +108,7 @@ layout and the lock must therefore change in both tools in the same release.
 | Windows cache access | Each read or write starts Windows PowerShell 5.1 (about 0.5 s), which calls Credential Manager through P/Invoke. The script and the token travel only over the process's command line (script) and pipes (token); the token is never on a command line. |
 | Windows event log | PowerShell records the helper script as a suspicious script block (event 4104, level Warning, `Microsoft-Windows-PowerShell/Operational`) on every run, even without a logging policy. The event never contains the token. Security monitoring that collects these events will see it. |
 | Constrained Language Mode | Under AppLocker or WDAC, PowerShell refuses the helper and the Node tool runs without a cache, with a warning. |
-| macOS cache | Each read, write or delete runs a short JavaScript for Automation script in `/usr/bin/osascript` that calls `SecItemCopyMatching`, `SecItemUpdate`/`SecItemAdd` or `SecItemDelete`. The value goes in as bytes on its stdin, never on a command line, and there is no length limit. An item created by one tool trusts that tool's program (`/usr/bin/osascript` for the Node tool, the Python binary for the Python tool), so the keychain may ask when the other tool reads it. Items cached by version 1.0.0 trust `/usr/bin/security`, so the first read after the upgrade asks once. A write that fails deletes the older entry. |
+| macOS cache | Each read, write or delete runs a short JavaScript for Automation script in `/usr/bin/osascript` that calls `SecItemCopyMatching`, `SecItemUpdate`/`SecItemAdd` or `SecItemDelete`. The value goes in as bytes on its stdin, never on a command line, and there is no length limit. An item trusts the program that wrote it last (`/usr/bin/osascript` for the Node tool, the Python binary for the Python tool), so the keychain asks when the other tool reads it; with both tools in use it can ask after each new sign-in. Items cached by version 1.0.0 trust `/usr/bin/security`, so the first read after the upgrade asks once. A write that fails deletes the older entry. |
 | Callback port on Windows | Not bound with `SO_EXCLUSIVEADDRUSE`. PKCE and the `state` check keep a code taken by another process useless. |
 | Isolation | Node.js always honours `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS`; there is no equivalent of `python -I`. The tool warns when `NODE_OPTIONS` is set. |
 | Certificates | The system store (`tls.getCACertificates("system")`) plus `NODE_EXTRA_CA_CERTS`. |
@@ -163,4 +163,5 @@ process are real.
 |---|---|
 | `PLUS4U_TEST_EXPECT_STORE` | `windows`, `macos`, `secret-tool` or `none`: a different store fails the suite. |
 | `PLUS4U_TEST_SKIP_NETWORK` | Skips the test that contacts `uuidentity.plus4u.net`. |
-| `PLUS4U_TEST_PYTHON` | A Python executable. Runs the tests that check the shared cache against `plus4u_login.py`. |
+| `PLUS4U_TEST_PYTHON` | A Python executable. Runs the tests that check the shared cache against `plus4u_login.py`. On macOS they compare the bytes each tool stores in its own keychain item, because a read across tools waits for a keychain dialog. |
+| `PLUS4U_TEST_KEYCHAIN_DIALOGS` | Any value, on macOS with `PLUS4U_TEST_PYTHON`: also runs the direct cross-tool reads. Answer each keychain dialog. |
