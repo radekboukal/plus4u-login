@@ -356,75 +356,80 @@ const SAFE_SERVICE = /^[A-Za-z0-9._-]+$/;
 
 const ERR_SEC_ITEM_NOT_FOUND = -25300;
 
-/** JavaScript for Automation run by /usr/bin/osascript: replaces the data of the generic
- *  password with service argv[0] and account argv[1] by the bytes on stdin, through
- *  SecItemUpdate in Security.framework, and prints the OSStatus. The bytes stay an NSData
- *  from stdin to the keychain: never a string, an argument, an environment variable or a
- *  file, so no length limit applies and no error message can contain them. Only the data
- *  changes: the item keeps its access list and the applications it trusts. */
-export const KEYCHAIN_UPDATE_JXA = [
+/** JavaScript for Automation run by /usr/bin/osascript: one keychain operation on the
+ *  generic password with service argv[1] and account argv[2], through SecItem* in
+ *  Security.framework. argv[0] is "read", "write" or "delete". It prints "status <OSStatus>",
+ *  and for a read that found the item, a space and the data as base64. A write takes the
+ *  value as bytes on stdin and keeps them an NSData: they are never an argument, an
+ *  environment variable or a file, so no length limit applies. The attribute keys are given
+ *  by value ("class", "svce", ...), because the kSec* constants reach JXA as opaque
+ *  references that SecItem* refuses (errSecParam). */
+export const KEYCHAIN_JXA = [
   "ObjC.import('Foundation'); ObjC.import('Security');",
   "function run(argv) {",
+  "  var op = argv[0], q = $.NSMutableDictionary.alloc.init, s;",
+  "  q.setObjectForKey($('genp'), $('class'));",
+  "  q.setObjectForKey($(argv[1]), $('svce'));",
+  "  q.setObjectForKey($(argv[2]), $('acct'));",
+  "  if (op === 'read') {",
+  "    q.setObjectForKey($.NSNumber.numberWithBool(true), $('r_Data'));",
+  "    q.setObjectForKey($('m_LimitOne'), $('m_Limit'));",
+  "    var out = Ref();",
+  "    s = $.SecItemCopyMatching(q, out);",
+  "    if (s !== 0) return 'status ' + s;",
+  "    return 'status 0 ' + ObjC.castRefToObject(out[0]).base64EncodedStringWithOptions(0).js;",
+  "  }",
+  "  if (op === 'delete') return 'status ' + $.SecItemDelete(q);",
+  "  if (op !== 'write') return 'unknown operation';",
   "  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;",
-  "  var query = $.NSMutableDictionary.alloc.init;",
-  "  query.setObjectForKey($.kSecClassGenericPassword, $.kSecClass);",
-  "  query.setObjectForKey($(argv[0]), $.kSecAttrService);",
-  "  query.setObjectForKey($(argv[1]), $.kSecAttrAccount);",
   "  var change = $.NSMutableDictionary.alloc.init;",
-  "  change.setObjectForKey(data, $.kSecValueData);",
-  "  return 'status ' + $.SecItemUpdate(query, change);",
+  "  change.setObjectForKey(data, $('v_Data'));",
+  "  s = $.SecItemUpdate(q, change);",
+  "  if (s === -25300) {",
+  "    var item = $.NSMutableDictionary.dictionaryWithDictionary(q);",
+  "    item.setObjectForKey(data, $('v_Data'));",
+  "    s = $.SecItemAdd(item, null);",
+  // errSecDuplicateItem: another process added it in the meantime.
+  "    if (s === -25299) s = $.SecItemUpdate(q, change);",
+  "  }",
+  "  return 'status ' + s;",
   "}",
 ].join("\n");
 
 /** Generic password in the user's default keychain, stored as the UTF-8 bytes of the value
- *  as plus4u_login.py stores it. Read and delete go through /usr/bin/security. A write
- *  replaces the data through KEYCHAIN_UPDATE_JXA with the value on stdin; a missing item
- *  is first created empty by /usr/bin/security, so it trusts that program, as before, and
- *  reads do not ask. The value is never in argv. */
+ *  as plus4u_login.py stores it. Every operation runs KEYCHAIN_JXA in /usr/bin/osascript,
+ *  so the items the Node tool creates trust that one program and it reads them without a
+ *  prompt. The value is never in argv. */
 export class MacKeychainStore {
-  constructor(service, exe = "/usr/bin/security", osascript = "/usr/bin/osascript") {
+  constructor(service, osascript = "/usr/bin/osascript") {
     if (!SAFE_SERVICE.test(service)) throw new Error(`unsafe keychain service name: ${printable(service)}`);
     this.name = "macOS Keychain";
     this.service = service;
-    this.exe = exe;
     this.osascript = osascript;
   }
 
-  #run(args, input = "") {
-    return runChild(this.exe, args, input, `security ${args[0]}`);
-  }
-
-  /** The OSStatus of SecItemUpdate. The helper's stderr never goes into a message: it is
-   *  not supposed to hold the value, but nothing here depends on that. */
-  #update(value) {
-    const result = runChild(this.osascript, ["-l", "JavaScript", "-e", KEYCHAIN_UPDATE_JXA, this.service, ACCOUNT],
-      value, "osascript keychain helper");
+  /** {status, data} of one helper run. The helper's stderr never goes into a message: it
+   *  is not supposed to hold the value, but nothing here depends on that. */
+  #run(op, input = "") {
+    const result = runChild(this.osascript, ["-l", "JavaScript", "-e", KEYCHAIN_JXA, op, this.service, ACCOUNT],
+      input, "osascript keychain helper");
     if (result.status !== 0) throw new Error(`osascript keychain helper exited with ${result.status ?? result.signal}`);
-    const match = /^status (-?\d+)\n?$/.exec(result.stdout);
+    const match = /^status (-?\d+)(?: ([A-Za-z0-9+/]*={0,2}))?\n?$/.exec(result.stdout);
     if (!match) throw new Error("osascript keychain helper returned unexpected output");
-    return Number(match[1]);
+    return { status: Number(match[1]), data: match[2] };
   }
 
   read() {
-    const result = this.#run(["find-generic-password", "-s", this.service, "-a", ACCOUNT, "-w"]);
-    if (result.status === 44) return null; // errSecItemNotFound
-    if (result.status !== 0) throw new Error(`security find-generic-password failed: ${printable(result.stderr) || "no detail"}`);
-    return result.stdout.replace(/\n$/, "");
+    const { status, data } = this.#run("read");
+    if (status === ERR_SEC_ITEM_NOT_FOUND) return null;
+    if (status !== 0 || data === undefined) throw new Error(`Keychain read failed (OSStatus ${status})`);
+    return Buffer.from(data, "base64").toString("utf8");
   }
 
   write(value) {
     try {
-      let status = this.#update(value);
-      if (status === ERR_SEC_ITEM_NOT_FOUND) {
-        // Empty, so nothing secret is in argv. Exit 45 (errSecDuplicateItem): another
-        // process created it in the meantime, and the update below overwrites it.
-        const added = this.#run(["add-generic-password", "-s", this.service, "-a", ACCOUNT, "-w", ""]);
-        if (added.status !== 0 && added.status !== 45) {
-          throw new Error(`security add-generic-password failed: ${printable(added.stderr) || "no detail"}`);
-        }
-        status = this.#update(value);
-      }
-      if (status !== 0) throw new Error(`SecItemUpdate failed (OSStatus ${status})`);
+      const { status } = this.#run("write", value);
+      if (status !== 0) throw new Error(`Keychain write failed (OSStatus ${status})`);
       if (this.read() !== value) throw new Error("Keychain write failed");
     } catch (err) {
       // An older value must not stay: it may hold the token of another identity.
@@ -438,10 +443,8 @@ export class MacKeychainStore {
   }
 
   delete() {
-    const result = this.#run(["delete-generic-password", "-s", this.service, "-a", ACCOUNT]);
-    if (result.status !== 0 && result.status !== 44) {
-      throw new Error(`security delete-generic-password failed: ${printable(result.stderr) || "no detail"}`);
-    }
+    const { status } = this.#run("delete");
+    if (status !== 0 && status !== ERR_SEC_ITEM_NOT_FOUND) throw new Error(`Keychain delete failed (OSStatus ${status})`);
   }
 }
 
@@ -505,8 +508,8 @@ export function usesSecretTool() {
 export function openStore(service = SERVICE) {
   if (process.platform === "win32") return new WindowsStore(service);
   if (process.platform === "darwin") {
-    if (!fs.existsSync("/usr/bin/security")) {
-      eprint("Warning: the OS secret store is not usable (security not found).");
+    if (!fs.existsSync("/usr/bin/osascript")) {
+      eprint("Warning: the OS secret store is not usable (osascript not found).");
       return null;
     }
     return new MacKeychainStore(service);
@@ -548,7 +551,8 @@ export function readCache(store) {
 }
 
 /** Compact JSON with every non-ASCII character escaped, as plus4u_login.py writes it with
- *  json.dumps(..., separators=(",", ":")). The macOS keychain tool prints ASCII as text. */
+ *  json.dumps(..., separators=(",", ":")).
+ *  Both tools then store the same bytes. */
 export function asciiJson(value) {
   return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
