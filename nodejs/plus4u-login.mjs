@@ -500,3 +500,89 @@ export function writeCache(store, token, expiresAt) {
     eprint(`Warning: the token was not cached (${store.name}): ${errorText(err)}`);
   }
 }
+
+// --------------------------------------------------------------------------------------
+// OIDC over HTTPS (system certificate store, redirects refused)
+// --------------------------------------------------------------------------------------
+
+let systemCaCache;
+
+/** The operating system's trusted certificates, plus NODE_EXTRA_CA_CERTS. */
+export function systemCa() {
+  systemCaCache ??= [...tls.getCACertificates("system"), ...tls.getCACertificates("extra")];
+  return systemCaCache;
+}
+
+/** Only error codes from an error response, never its echoed input values. */
+export function errorSummary(raw) {
+  const body = jsonDict(raw);
+  if (!body) return "";
+  const codes = typeof body.error === "string" ? [body.error] : [];
+  const map = body.uuAppErrorMap;
+  if (map && typeof map === "object" && !Array.isArray(map)) codes.push(...Object.keys(map));
+  return codes.length ? ` (${printable(codes.join(", "))})` : "";
+}
+
+export function httpJson(url, body = null, { ca } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || parsed.protocol !== "https:") {
+    return Promise.reject(new LoginError(`Refusing non-HTTPS OIDC endpoint: ${printable(url)}`));
+  }
+  const host = parsed.host;
+  const data = body === null ? null : Buffer.from(JSON.stringify(body), "utf8");
+  const headers = { Accept: "application/json" };
+  if (data) Object.assign(headers, { "Content-Type": "application/json", "Content-Length": data.length });
+  return new Promise((resolve, reject) => {
+    // agent: false, so no pooled connection keeps the process alive; redirects are never followed.
+    const req = https.request(parsed, {
+      method: data ? "POST" : "GET", headers, ca: ca ?? systemCa(), agent: false, timeout: HTTP_TIMEOUT_MS,
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) req.destroy(new LoginError(`Response from ${host} is too large`));
+        else chunks.push(chunk);
+      });
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          reject(new LoginError(`HTTP ${res.statusCode} from ${host}${errorSummary(raw)}`));
+          return;
+        }
+        const result = jsonDict(raw);
+        if (result) resolve(result);
+        else reject(new LoginError(`Unexpected response from ${host}`));
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("timed out")));
+    req.on("error", (err) => reject(err instanceof LoginError
+      ? err : new LoginError(`Cannot reach ${host}: ${printable(err.message || err.code || String(err))}`)));
+    req.end(data ?? undefined);
+  });
+}
+
+function isHttpsUrl(value) {
+  try {
+    return typeof value === "string" && new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export async function getMetadata(deps = {}) {
+  const request = deps.httpJson ?? httpJson;
+  const meta = await request(`${CONFIG.uri}/.well-known/openid-configuration`, null, { ca: deps.ca });
+  if (typeof meta.issuer !== "string" || meta.issuer.replace(/\/+$/, "") !== CONFIG.uri) {
+    throw new LoginError("OIDC metadata names another issuer than PLUS4U_OIDC_URI");
+  }
+  for (const key of ["authorization_endpoint", "token_endpoint"]) {
+    if (!isHttpsUrl(meta[key])) throw new LoginError(`OIDC metadata has no HTTPS ${key}`);
+  }
+  return meta;
+}
