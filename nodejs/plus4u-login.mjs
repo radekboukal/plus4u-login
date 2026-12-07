@@ -453,3 +453,50 @@ export function openStore(service = SERVICE) {
   const exe = findOnPath("secret-tool");
   return exe ? new SecretToolStore(service, exe) : null;
 }
+
+// --------------------------------------------------------------------------------------
+// Token cache
+// --------------------------------------------------------------------------------------
+
+const ISO_WITH_ZONE = /(?:Z|[+-]\d\d:\d\d)$/;
+
+/** {token, expiresAt, uuIdentity} if a usable token for this provider is cached, else null. */
+export function readCache(store) {
+  let raw;
+  try {
+    raw = store.read();
+  } catch (err) {
+    eprint(`Warning: cannot read the token cache (${store.name}): ${errorText(err)}`);
+    return null;
+  }
+  const cached = jsonDict(raw);
+  if (!cached || cached.version !== 2) return null; // older formats are not trusted
+  if (cached.provider !== CONFIG.uri || cached.client !== CONFIG.clientId) return null;
+  const { token, expiresAt } = cached;
+  if (typeof token !== "string" || typeof expiresAt !== "string" || !ISO_WITH_ZONE.test(expiresAt)) return null;
+  const expiry = Date.parse(expiresAt);
+  if (Number.isNaN(expiry)) return null;
+  let claims;
+  try {
+    claims = jwtClaims(token);
+  } catch {
+    return null;
+  }
+  if (expiry - Date.now() <= TOKEN_BUFFER_MS) return null;
+  return { token, expiresAt: new Date(expiry), uuIdentity: claims.uuidentity ?? null };
+}
+
+/** Compact JSON with every non-ASCII character escaped, as plus4u_login.py writes it with
+ *  json.dumps(..., separators=(",", ":")). The macOS keychain tool prints ASCII as text. */
+export function asciiJson(value) {
+  return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+export function writeCache(store, token, expiresAt) {
+  const value = { version: 2, token, expiresAt: iso(expiresAt), provider: CONFIG.uri, client: CONFIG.clientId };
+  try {
+    store.write(asciiJson(value));
+  } catch (err) {
+    eprint(`Warning: the token was not cached (${store.name}): ${errorText(err)}`);
+  }
+}
