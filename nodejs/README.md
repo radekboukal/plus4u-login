@@ -108,7 +108,7 @@ layout and the lock must therefore change in both tools in the same release.
 | Windows cache access | Each read or write starts Windows PowerShell 5.1 (about 0.5 s), which calls Credential Manager through P/Invoke. The script and the token travel only over the process's command line (script) and pipes (token); the token is never on a command line. |
 | Windows event log | PowerShell records the helper script as a suspicious script block (event 4104, level Warning, `Microsoft-Windows-PowerShell/Operational`) on every run, even without a logging policy. The event never contains the token. Security monitoring that collects these events will see it. |
 | Constrained Language Mode | Under AppLocker or WDAC, PowerShell refuses the helper and the Node tool runs without a cache, with a warning. |
-| macOS cache | Through `/usr/bin/security`. An item written by one tool trusts that tool's program, so the keychain may ask once when the other tool reads it. |
+| macOS cache | Through `/usr/bin/security`. An item written by one tool trusts that tool's program, so the keychain may ask once when the other tool reads it. The Node tool caches only values up to about 2000 bytes there (`security -i` reads at most 4095 characters per line), so a token longer than about 1850 characters is not cached. The Python tool has no such limit. |
 | Callback port on Windows | Not bound with `SO_EXCLUSIVEADDRUSE`. PKCE and the `state` check keep a code taken by another process useless. |
 | Isolation | Node.js always honours `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS`; there is no equivalent of `python -I`. The tool warns when `NODE_OPTIONS` is set. |
 | Certificates | The system store (`tls.getCACertificates("system")`) plus `NODE_EXTRA_CA_CERTS`. |
@@ -121,6 +121,7 @@ layout and the lock must therefore change in both tools in the same release.
 | `Refusing to write the token: stdout must be a pipe ...` | Capture the output, or call `getToken()`. |
 | `Warning: cannot read the token cache (Windows Credential Manager): PowerShell runs in Constrained Language Mode` | AppLocker or WDAC restricts PowerShell. The tool signs in on every call. |
 | `Warning: cannot read the token cache ...: the credential cache is locked by another process` | Another process held the cache lock for more than 15 s. Run it again. |
+| `Warning: the token was not cached (macOS Keychain): value too long for security -i ...` | On macOS the Node tool caches only values up to about 2000 bytes, which is a token of about 1850 characters. A longer token works but signs in on every call. The Python tool has no such limit. |
 | `Warning: no OS secret store found; the token is not cached. Install secret-tool to cache it.` | Linux without `secret-tool`. |
 | `Browser login timed out`, `Invalid OAuth state`, `Sign-in failed: ...`, `HTTP 3xx from ...`, `Cannot reach ...`, issuer and client errors | As in the [Python README](../README.md#troubleshooting). |
 

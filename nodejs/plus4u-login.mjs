@@ -159,7 +159,9 @@ function runChild(file, args, input, what) {
   const result = spawnSync(file, args, {
     input, encoding: "utf8", timeout: STORE_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
   });
-  if (result.error) throw new Error(`${what} failed: ${errorText(result.error)}`);
+  // A child that exits early leaves spawnSync with both a status and an EPIPE error: the
+  // status (and the child's message) matters more then.
+  if (result.error && result.status === null) throw new Error(`${what} failed: ${errorText(result.error)}`);
   return result;
 }
 
@@ -235,7 +237,12 @@ export function runCredentialHelper(lockPath, ops) {
   if (result.status !== 0) {
     throw new Error(printable(result.stderr.trim()) || `PowerShell credential helper exited with ${result.status}`);
   }
-  return result.stdout.split(/\r?\n/).filter(Boolean).map((line) => (line === "-" ? null : Buffer.from(line.slice(1), "base64")));
+  const lines = result.stdout.split(/\r?\n/).filter(Boolean);
+  const reads = ops.filter((op) => op.startsWith("R ")).length;
+  if (lines.length !== reads || lines.some((line) => line !== "-" && !line.startsWith("+"))) {
+    throw new Error("PowerShell credential helper returned unexpected output");
+  }
+  return lines.map((line) => (line === "-" ? null : Buffer.from(line.slice(1), "base64")));
 }
 
 const UTF16 = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: true });
@@ -347,6 +354,11 @@ export class WindowsStore {
 
 const SAFE_SERVICE = /^[A-Za-z0-9._-]+$/;
 
+// "security -i" reads each command line into a 4096-byte buffer: readline stops after 4095
+// characters and the rest would run as the next command. A line (with its newline) of this
+// many bytes or more is therefore refused.
+const SECURITY_LINE_LIMIT = 4095;
+
 /** Generic password in the user's default keychain through /usr/bin/security. The value
  *  goes in as hex on the stdin of "security -i", never in argv. */
 export class MacKeychainStore {
@@ -371,9 +383,15 @@ export class MacKeychainStore {
 
   write(value) {
     const hex = Buffer.from(value, "utf8").toString("hex");
-    const result = this.#run(["-i"], `add-generic-password -U -s ${this.service} -a ${ACCOUNT} -X ${hex}\n`);
-    // "security -i" does not report a failed command in its exit code: read it back.
-    if (this.read() !== value) throw new Error(`Keychain write failed: ${printable(result.stderr) || "no detail"}`);
+    const line = `add-generic-password -U -s ${this.service} -a ${ACCOUNT} -X ${hex}\n`;
+    // A longer line would be cut and its rest run as another command, and -U could then
+    // overwrite the shared entry with a truncated value.
+    const bytes = Buffer.byteLength(line, "utf8");
+    if (bytes >= SECURITY_LINE_LIMIT) throw new Error(`value too long for security -i (${bytes} bytes)`);
+    this.#run(["-i"], line);
+    // "security -i" does not report a failed command in its exit code: read it back. Its
+    // stderr may echo the command line, so it never goes into a message.
+    if (this.read() !== value) throw new Error("Keychain write failed");
   }
 
   delete() {
@@ -718,7 +736,8 @@ export function browserCommand(url, platform = process.platform, env = process.e
   }
   if (platform === "darwin") return ["/usr/bin/open", [url]];
   if (!(env.DISPLAY || env.WAYLAND_DISPLAY)) return null;
-  return ["xdg-open", [url]];
+  const opener = findOnPath("xdg-open", env); // absolute PATH entries only
+  return opener ? [opener, [url]] : null;
 }
 
 /** The launcher gets null streams, so neither it nor the browser can hold or write into
@@ -779,6 +798,7 @@ function waitForCallback(cb, timeoutMs) {
 
 /** Interactive sign-in. Resolves {token, expiresAt: Date}. */
 export async function browserLogin({ openBrowser = true, timeoutS = 300 } = {}, deps = {}) {
+  if (!Number.isFinite(timeoutS) || timeoutS <= 0) throw new LoginError("timeoutS must be a positive number of seconds");
   const request = deps.httpJson ?? httpJson;
   const meta = await getMetadata(deps);
   // PKCE (RFC 7636, S256): the client secret is public, so without it anyone who sees the
@@ -842,7 +862,8 @@ export async function browserLogin({ openBrowser = true, timeoutS = 300 } = {}, 
   if (typeof response.expires_in === "number") candidates.push(now + response.expires_in * 1000);
   if (typeof claims.exp === "number") candidates.push(claims.exp * 1000);
   const expiry = candidates.length ? Math.min(...candidates) : now + DEFAULT_TOKEN_EXPIRY_MS;
-  if (!Number.isFinite(expiry) || Math.abs(expiry) > 8.64e15) throw new LoginError("The token has an invalid expiry");
+  // Python's datetime cannot represent an expiry after the year 9999.
+  if (!Number.isFinite(expiry) || expiry > Date.UTC(9999, 11, 31, 23, 59, 59, 999)) throw new LoginError("The token has an invalid expiry");
   if (expiry <= now) throw new LoginError("Received an already expired token");
   requireRemainingLifetime(expiry);
   eprint(`Signed in as ${printable(String(claims.uuidentity))}, token valid until ${iso(expiry)}.`);

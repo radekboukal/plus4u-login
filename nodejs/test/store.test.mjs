@@ -37,6 +37,11 @@ describe("store", { skip: skipStore || (EXPECTED === "none" && "no store expecte
 
   test("large value roundtrip", () => {
     const value = "x".repeat(5000);
+    if (store.name === "macOS Keychain") {
+      // security -i reads only 4095 characters per line.
+      assert.throws(() => store.write(value), /value too long for security -i/);
+      return;
+    }
     store.write(value);
     assert.equal(store.read(), value);
   });
@@ -190,6 +195,28 @@ describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }
   test("a keychain write that does not stick fails", () => {
     const exe = script("security-ignores-writes", "cat > /dev/null; exit 0");
     assert.throws(() => new MacKeychainStore("plus4u-login-test", exe).write("value"), /Keychain write failed/);
+  });
+
+  test("a keychain value too long for security -i is refused before anything runs", () => {
+    fs.rmSync(log, { force: true });
+    const exe = script("security-never", "exit 0");
+    assert.throws(() => new MacKeychainStore("plus4u-login-test", exe).write("x".repeat(2100)),
+      /value too long for security -i/);
+    assert.equal(fs.existsSync(log), false);
+  });
+
+  test("security -i stderr never reaches the error message", () => {
+    const value = "SECRET-TOKEN-VALUE";
+    const exe = script("security-echoes", `case "$1" in -i) cat >&2;; esac; exit 0`);
+    let message = "";
+    try {
+      new MacKeychainStore("plus4u-login-test", exe).write(value);
+    } catch (err) {
+      message = String(err.message);
+    }
+    assert.match(message, /Keychain write failed/);
+    assert.ok(!message.includes(value));
+    assert.ok(!message.includes(Buffer.from(value).toString("hex")));
   });
 
   test("the keychain value travels as hex on stdin", () => {

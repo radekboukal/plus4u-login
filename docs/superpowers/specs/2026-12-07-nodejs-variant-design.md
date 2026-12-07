@@ -226,7 +226,15 @@ told.
   `add-generic-password -U -s <service> -a <account> -X <hex of the UTF-8 value>`.
   The value is never in argv. `security -i` does not report the result of a
   command through its exit code, so the write is read back and compared. A
-  mismatch fails with the printable stderr.
+  mismatch fails with a fixed `Keychain write failed`; the stderr of
+  `security -i` may echo the command line and never goes into a message.
+- **Length limit:** `security -i` reads each line into a 4096-byte buffer
+  (readline stops after 4095 characters) and runs the rest as the next command,
+  so a long value would be cut and `-U` could overwrite the shared entry with
+  garbage. A line of 4095 bytes or more, newline included, is refused before
+  anything runs (`value too long for security -i`). The Node tool therefore
+  caches on macOS only values up to about 2000 bytes; a longer token is not
+  cached and the caller gets a warning. The Python tool has no such limit.
 - **Delete:** `security delete-generic-password -s <service> -a <account>`. Exit 44
   is fine.
 - The service name must match `^[A-Za-z0-9._-]+$`, so it cannot change the

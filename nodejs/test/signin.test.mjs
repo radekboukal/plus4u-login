@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { CONFIG, LoginError, browserCommand, browserLogin } from "../plus4u-login.mjs";
 import { httpGet, makeJwt } from "./helpers.mjs";
@@ -58,9 +60,19 @@ test("browser commands per platform", () => {
   assert.deepEqual(browserCommand(url, "win32", {}),
     ["C:\\Windows\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", url]]);
   assert.deepEqual(browserCommand(url, "darwin", {}), ["/usr/bin/open", [url]]);
-  assert.deepEqual(browserCommand(url, "linux", { DISPLAY: ":0" }), ["xdg-open", [url]]);
-  assert.deepEqual(browserCommand(url, "linux", { WAYLAND_DISPLAY: "wayland-0" }), ["xdg-open", [url]]);
-  assert.equal(browserCommand(url, "linux", {}), null);
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "p4u-xdg-"));
+  try {
+    const empty = { DISPLAY: ":0", PATH: bin };
+    assert.equal(browserCommand(url, "linux", empty), null); // no xdg-open on PATH
+    assert.equal(browserCommand(url, "linux", { DISPLAY: ":0", PATH: "relative/bin" }), null);
+    const opener = path.join(bin, "xdg-open");
+    fs.writeFileSync(opener, "#!/bin/sh\n", { mode: 0o755 });
+    assert.deepEqual(browserCommand(url, "linux", { DISPLAY: ":0", PATH: bin }), [opener, [url]]);
+    assert.deepEqual(browserCommand(url, "linux", { WAYLAND_DISPLAY: "wayland-0", PATH: bin }), [opener, [url]]);
+    assert.equal(browserCommand(url, "linux", { PATH: bin }), null); // no graphical session
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
 });
 
 test("the authorization request carries the client, redirect, state and PKCE", async (t) => {
@@ -157,6 +169,23 @@ test("a short-lived or expired token is refused", async (t) => {
   ]) {
     const { httpJson } = provider({ response });
     await assert.rejects(browserLogin({}, { httpJson, browser: signingBrowser() }), message);
+  }
+});
+
+test("an expiry beyond the year 9999 is invalid", async (t) => {
+  captureStderr(t);
+  const year10000 = Date.UTC(10000, 0, 1) / 1000;
+  const { httpJson } = provider({ response: { id_token: idToken({ exp: year10000 }) } });
+  await assert.rejects(browserLogin({}, { httpJson, browser: signingBrowser() }), /invalid expiry/);
+});
+
+test("timeoutS must be a positive finite number", async (t) => {
+  captureStderr(t);
+  for (const timeoutS of [NaN, Infinity, 0, -5, "10"]) {
+    const { calls, httpJson } = provider();
+    await assert.rejects(browserLogin({ timeoutS }, { httpJson, browser: signingBrowser() }),
+      /timeoutS must be a positive number of seconds/);
+    assert.equal(calls.length, 0);
   }
 });
 
