@@ -4,6 +4,14 @@ All notable changes to `plus4u_login.py`. Versions follow
 [Semantic Versioning](https://semver.org/); the version is in
 `plus4u_login.__version__` and `python -I plus4u_login.py --version`.
 
+## Unreleased
+
+### Added
+
+- **The Node.js variant shares the token cache.** `nodejs/plus4u-login.mjs`
+  reads and writes the same entry, format and Windows lock. From now on a change
+  to any of them must be made in both tools in the same release.
+
 ## 1.2.0 - 2026-12-06
 
 ### Changed
