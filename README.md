@@ -26,11 +26,19 @@ Tests run on Windows, macOS and Linux in
 | Path | What it is |
 |---|---|
 | `plus4u_login.py` | The tool: one file, standard library only. |
+| `nodejs/` | The Node.js variant, `plus4u-login.mjs`, with its own README, tests and changelog. It shares the token cache with `plus4u_login.py`. |
 | `.python/` | A copy of the official Windows embeddable Python 3.14.10 package (Windows only). Nothing is installed, and nothing is added to PATH or the registry. It is listed in `.gitignore`; see [Recreating the portable Python](#recreating-the-portable-python-for-windows). |
 | `docs/architecture.svg` | The architecture diagram as a static image. |
 | `CHANGELOG.md` | What changed in each version. |
 | `tests/` | The test suite (`unittest`, standard library only) and a helper that runs the CLI with a mocked sign-in. |
 | `.github/workflows/tests.yml` | CI: runs the tests on Windows, macOS and Linux. |
+
+## Node.js variant
+
+[`nodejs/plus4u-login.mjs`](nodejs/README.md) does the same for Node.js 22.15 and
+newer, without dependencies: the same commands, options and exit codes, plus
+`await getToken()` for Node.js applications. It shares the token cache with this
+tool, so one sign-in serves both. See [nodejs/README.md](nodejs/README.md).
 
 ## Using it from your application
 
@@ -342,6 +350,11 @@ stored under service `plus4u-login`, account `token`.
 
 The first call after upgrading signs in again. Older entries lack a record that
 the mandatory PKCE and ID token expiry checks were applied.
+
+The Node.js variant in `nodejs/` reads and writes the same entry, in the same
+format and, on Windows, under the same lock. A change to the format, the chunk
+layout or the lock must be made in both tools in the same release. On macOS the
+keychain may ask once when one tool first reads an item the other tool wrote.
 
 A current-format cached token is used only if all three hold:
 - it was cached for the current provider and client;

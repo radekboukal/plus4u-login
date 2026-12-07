@@ -104,3 +104,92 @@ jobs:
       - name: Run tests
         if: matrix.store != 'secret-tool'
         run: python -I -m unittest discover -s tests -v
+
+  node:
+    name: Node.js, ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows, Credential Manager
+            os: windows-latest
+            node: "24"
+            store: windows
+            interop: true
+          # The minimum Node.js version: tls.getCACertificates() exists from 22.15.
+          - name: Windows, Credential Manager, Node.js 22.15
+            os: windows-latest
+            node: "22.15.0"
+            store: windows
+            interop: false
+          # No interop on macOS: the keychain would ask before one tool reads the other's item.
+          - name: macOS, Keychain
+            os: macos-latest
+            node: "24"
+            store: macos
+            interop: false
+          - name: Linux, Secret Service
+            os: ubuntu-latest
+            node: "24"
+            store: secret-tool
+            interop: true
+          - name: Linux, no secret store, Node.js 22.15
+            os: ubuntu-22.04
+            node: "22.15.0"
+            store: none
+            interop: false
+    defaults:
+      run:
+        working-directory: nodejs
+    env:
+      PLUS4U_TEST_EXPECT_STORE: ${{ matrix.store }}
+      # Only one job contacts uuidentity.plus4u.net, so an outage there fails one job, not five.
+      PLUS4U_TEST_SKIP_NETWORK: ${{ matrix.store != 'secret-tool' && '1' || '' }}
+      # The interop tests run plus4u_login.py against the same store.
+      PLUS4U_TEST_PYTHON: ${{ matrix.interop && 'python' || '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: matrix.interop
+        with:
+          python-version: "3.13"
+
+      - run: npm run lint
+
+      - name: Prepare a temporary keychain
+        if: matrix.store == 'macos'
+        run: |
+          security create-keychain -p ci-pass ci.keychain
+          security list-keychains -d user -s ci.keychain
+          security default-keychain -d user -s ci.keychain
+          security unlock-keychain -p ci-pass ci.keychain
+          security set-keychain-settings -t 3600 ci.keychain
+
+      - name: Install Secret Service
+        if: matrix.store == 'secret-tool'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring libsecret-tools dbus
+
+      - name: Make sure no secret store is available
+        if: matrix.store == 'none'
+        run: |
+          if command -v secret-tool; then sudo apt-get remove -y libsecret-tools; fi
+
+      - name: Run tests with Secret Service
+        if: matrix.store == 'secret-tool'
+        run: |
+          dbus-run-session -- sh -c 'printf ci-pass | gnome-keyring-daemon --unlock --components=secrets >/dev/null && npm test'
+
+      - name: Run tests
+        if: matrix.store != 'secret-tool'
+        run: npm test
