@@ -848,3 +848,156 @@ export async function browserLogin({ openBrowser = true, timeoutS = 300 } = {}, 
   eprint(`Signed in as ${printable(String(claims.uuidentity))}, token valid until ${iso(expiry)}.`);
   return { token, expiresAt: new Date(expiry) };
 }
+
+// --------------------------------------------------------------------------------------
+// Public API
+// --------------------------------------------------------------------------------------
+
+function storeFor(deps) {
+  return deps.store !== undefined ? deps.store : openStore(deps.service ?? SERVICE);
+}
+
+/** A Plus4U token valid for at least 5 more minutes: from the OS cache, or by signing in.
+ *  Rejects with LoginError when no token can be obtained. */
+export async function getToken({ force = false, useCache = true, openBrowser = true, timeoutS = 300 } = {}, deps = {}) {
+  const store = useCache ? storeFor(deps) : null;
+  if (useCache && !store) {
+    const hint = usesSecretTool() ? " Install secret-tool to cache it." : "";
+    eprint(`Warning: no OS secret store found; the token is not cached.${hint}`);
+  }
+  if (store && !force) {
+    const cached = readCache(store);
+    if (cached) return cached.token;
+  }
+  const login = deps.login ?? browserLogin;
+  const result = await login({ openBrowser, timeoutS }, deps);
+  if (store) writeCache(store, result.token, result.expiresAt);
+  requireRemainingLifetime(result.expiresAt); // the store may have waited for an unlock prompt
+  return result.token;
+}
+
+// --------------------------------------------------------------------------------------
+// Command line
+// --------------------------------------------------------------------------------------
+
+const USAGE = `usage: plus4u-login-node {token,status,logout} [options]
+
+  token  [--force] [--no-cache] [--no-browser] [--timeout SECONDS]
+         write a valid token to stdout (pipe only); signs in if needed
+  status show the cached sign-in (never prints the token)
+  logout remove the cached token
+  --version`;
+
+export function parseCli(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: {
+      force: { type: "boolean" },
+      "no-cache": { type: "boolean" },
+      "no-browser": { type: "boolean" },
+      timeout: { type: "string" },
+      version: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  if (values.version || values.help) return { version: Boolean(values.version), help: Boolean(values.help) };
+  const command = positionals[0];
+  if (positionals.length !== 1 || !["token", "status", "logout"].includes(command)) {
+    throw new Error("expected exactly one command: token, status or logout");
+  }
+  const tokenOptions = ["force", "no-cache", "no-browser", "timeout"].filter((k) => values[k] !== undefined);
+  if (command !== "token" && tokenOptions.length) throw new Error(`--${tokenOptions[0]} applies only to token`);
+  let timeoutS = 300;
+  if (values.timeout !== undefined) {
+    if (!/^[0-9]+$/.test(values.timeout) || Number(values.timeout) <= 0) {
+      throw new Error("--timeout must be a positive number of seconds");
+    }
+    timeoutS = Number(values.timeout);
+  }
+  return { command, force: Boolean(values.force), noCache: Boolean(values["no-cache"]), noBrowser: Boolean(values["no-browser"]), timeoutS };
+}
+
+async function cmdToken(args, deps) {
+  if (!stdoutIsPipe()) {
+    eprint("Refusing to write the token: stdout must be a pipe read by your application, not a terminal "
+      + "or a file. Use e.g. TOKEN=$(node plus4u-login.mjs token), or call getToken() from Node.js.");
+    return 2;
+  }
+  const token = await getToken({
+    force: args.force, useCache: !args.noCache, openBrowser: !args.noBrowser, timeoutS: args.timeoutS,
+  }, deps);
+  writeAllSync(1, token);
+  return 0;
+}
+
+function cmdStatus(deps) {
+  const store = storeFor(deps);
+  const cached = store ? readCache(store) : null;
+  const info = {
+    authenticated: Boolean(cached),
+    uuIdentity: cached ? cached.uuIdentity : null,
+    expiresAt: cached ? iso(cached.expiresAt) : null,
+    store: store ? store.name : null,
+  };
+  writeAllSync(1, `${JSON.stringify(info, null, 2)}\n`);
+  return cached ? 0 : 1;
+}
+
+function cmdLogout(deps) {
+  const store = storeFor(deps);
+  if (!store) throw new LoginError("Cannot confirm token removal: OS secret store unavailable");
+  store.delete();
+  eprint("Cached token removed");
+  return 0;
+}
+
+/** Runs one command and resolves its exit code. deps are for tests only. */
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  let args;
+  try {
+    args = parseCli(argv);
+  } catch (err) {
+    eprint(`plus4u-login-node: error: ${errorText(err)}`);
+    eprint(USAGE);
+    return 2;
+  }
+  try {
+    if (args.version) {
+      writeAllSync(1, `plus4u-login-node ${VERSION}\n`);
+      return 0;
+    }
+    if (args.help) {
+      writeAllSync(1, `${USAGE}\n`);
+      return 0;
+    }
+    if (args.command === "token") return await cmdToken(args, deps);
+    if (args.command === "status") return cmdStatus(deps);
+    return cmdLogout(deps);
+  } catch (err) {
+    eprint(err instanceof LoginError ? `Error: ${err.message}` : `Error: ${err?.name ?? "Error"}: ${errorText(err)}`);
+    return 1;
+  }
+}
+
+/** The command-line entry point: Ctrl+C handling, the NODE_OPTIONS warning, the exit code. */
+export async function runCli(argv = process.argv.slice(2), deps = {}) {
+  process.on("SIGINT", () => {
+    eprint("Cancelled");
+    process.exit(130); // also closes the callback sockets
+  });
+  if (process.env.NODE_OPTIONS) eprint("Warning: NODE_OPTIONS is set; it can change how this tool runs.");
+  process.exit(await main(argv, deps));
+}
+
+function isEntryPoint() {
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// No top-level await: require() of an ES module (Node.js 22.12+) refuses modules that use it.
+if (isEntryPoint()) runCli();
