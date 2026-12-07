@@ -704,3 +704,147 @@ export function stopCallback(servers) {
     server.close();
   }
 }
+
+// --------------------------------------------------------------------------------------
+// Browser and sign-in
+// --------------------------------------------------------------------------------------
+
+/** The command that opens url, or null where no browser can be opened. Windows uses an
+ *  absolute path, never PATH or a shell. On Linux and other Unixes a browser can only
+ *  be opened inside a graphical session. */
+export function browserCommand(url, platform = process.platform, env = process.env) {
+  if (platform === "win32") {
+    return [path.win32.join(env.SystemRoot || "C:\Windows", "System32", "rundll32.exe"), ["url.dll,FileProtocolHandler", url]];
+  }
+  if (platform === "darwin") return ["/usr/bin/open", [url]];
+  if (!(env.DISPLAY || env.WAYLAND_DISPLAY)) return null;
+  return ["xdg-open", [url]];
+}
+
+/** The launcher gets null streams, so neither it nor the browser can hold or write into
+ *  the caller's pipes. It is not awaited beyond its start. */
+export function openBrowserQuietly([file, args]) {
+  const unavailable = (err) => eprint(`Browser launcher unavailable (${err?.code || err?.name || "error"}); open the sign-in URL above.`);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, args, { stdio: "ignore", windowsHide: true, detached: true });
+    } catch (err) {
+      unavailable(err);
+      resolve();
+      return;
+    }
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+    child.once("error", (err) => {
+      unavailable(err);
+      resolve();
+    });
+  });
+}
+
+async function defaultBrowser(url) {
+  const command = browserCommand(url);
+  if (command) await openBrowserQuietly(command);
+}
+
+export function requireRemainingLifetime(expiresAt) {
+  if (Number(expiresAt) - Date.now() <= TOKEN_BUFFER_MS) {
+    throw new LoginError("The token has less than five minutes of usable lifetime remaining");
+  }
+}
+
+/** Waits for the callback; setTimeout cannot wait longer than 2^31-1 ms at once. */
+function waitForCallback(cb, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    let timer;
+    const arm = () => {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        reject(new LoginError("Browser login timed out"));
+        return;
+      }
+      timer = setTimeout(arm, Math.min(left, 2 ** 31 - 1));
+    };
+    cb.promise.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+    arm();
+  });
+}
+
+/** Interactive sign-in. Resolves {token, expiresAt: Date}. */
+export async function browserLogin({ openBrowser = true, timeoutS = 300 } = {}, deps = {}) {
+  const request = deps.httpJson ?? httpJson;
+  const meta = await getMetadata(deps);
+  // PKCE (RFC 7636, S256): the client secret is public, so without it anyone who sees the
+  // authorization code could redeem it.
+  const methods = meta.code_challenge_methods_supported;
+  if (!Array.isArray(methods) || !methods.includes("S256")) throw new LoginError("OIDC provider must advertise PKCE S256");
+  const verifier = crypto.randomBytes(64).toString("base64url");
+  const state = crypto.randomBytes(16).toString("hex");
+  const { port, cb, servers } = await startCallback(state);
+  const redirectUri = `http://localhost:${port}`;
+  let code;
+  try {
+    const query = new URLSearchParams({
+      client_id: CONFIG.clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: CONFIG.scope,
+      state,
+      code_challenge: crypto.createHash("sha256").update(verifier, "ascii").digest("base64url"),
+      code_challenge_method: "S256",
+    });
+    const endpoint = meta.authorization_endpoint; // may already carry a query (RFC 6749, 3.1)
+    const authUrl = `${endpoint}${endpoint.includes("?") ? "&" : "?"}${query}`;
+    eprint("Sign in to Plus4U in the browser. If no browser opened, open this URL:");
+    eprint(authUrl);
+    if (openBrowser) await (deps.browser ?? defaultBrowser)(authUrl);
+    await waitForCallback(cb, timeoutS * 1000);
+    if (cb.error || !cb.code) throw new LoginError(cb.error || "No authorization code received");
+    code = cb.code;
+  } finally {
+    stopCallback(servers);
+  }
+
+  const response = await request(meta.token_endpoint, {
+    grant_type: "authorization_code",
+    code,
+    client_id: CONFIG.clientId,
+    client_secret: CONFIG.clientSecret,
+    scope: CONFIG.scope,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+  }, { ca: deps.ca });
+  const token = response.id_token || response.access_token;
+  if (typeof token !== "string" || !token) throw new LoginError("Authentication failed - no token in the token response");
+  const claims = jwtClaims(token);
+  if (response.id_token) {
+    // An id_token must name its issuer and the client it was issued for (OpenID Connect
+    // Core 3.1.3.7). An access_token used as a fallback carries no such guarantee.
+    const { iss, aud } = claims;
+    if (typeof iss !== "string" || iss.replace(/\/+$/, "") !== CONFIG.uri) {
+      throw new LoginError("The token was issued by another issuer than PLUS4U_OIDC_URI");
+    }
+    if (aud !== CONFIG.clientId && !(Array.isArray(aud) && aud.includes(CONFIG.clientId))) {
+      throw new LoginError("The token was issued for another client than PLUS4U_OIDC_CLIENT_ID");
+    }
+    if (typeof claims.exp !== "number") throw new LoginError("The ID token must contain a numeric exp claim");
+  }
+  const now = Date.now();
+  // The earliest of the known expiries: expires_in may describe the access token, not the id_token.
+  const candidates = [];
+  if (typeof response.expires_in === "number") candidates.push(now + response.expires_in * 1000);
+  if (typeof claims.exp === "number") candidates.push(claims.exp * 1000);
+  const expiry = candidates.length ? Math.min(...candidates) : now + DEFAULT_TOKEN_EXPIRY_MS;
+  if (!Number.isFinite(expiry) || Math.abs(expiry) > 8.64e15) throw new LoginError("The token has an invalid expiry");
+  if (expiry <= now) throw new LoginError("Received an already expired token");
+  requireRemainingLifetime(expiry);
+  eprint(`Signed in as ${printable(String(claims.uuidentity))}, token valid until ${iso(expiry)}.`);
+  return { token, expiresAt: new Date(expiry) };
+}
