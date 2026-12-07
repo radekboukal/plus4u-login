@@ -179,7 +179,7 @@ describe("Windows store", { skip: !isWindows && "Windows only" }, () => {
   });
 });
 
-describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }, () => {
+describe("fake osascript and secret-tool", { skip: isWindows && "needs /bin/sh" }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "p4u-fake-"));
   const log = path.join(dir, "log");
   const script = (name, body) => {
@@ -188,57 +188,69 @@ describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }
     return file;
   };
 
-  // A fake osascript that keeps its stdin and answers with the given SecItemUpdate
-  // statuses in turn; a fake security whose find-generic-password prints `find`.
-  const fakeKeychain = (name, statuses, find = `cat '${log}.osascript-in'; printf '\\n'`) => {
-    for (const file of [log, `${log}.osascript-in`, `${log}.osascript-count`]) fs.rmSync(file, { force: true });
+  // A fake osascript: $5 is the operation. A write keeps its stdin and prints `write`'s
+  // status; a read runs `read`, by default the kept bytes as base64; a delete runs `del`.
+  const input = `${log}.osascript-in`;
+  const fakeKeychain = (name, { write = "0", read = `printf 'status 0 %s\\n' "$(base64 < '${input}' | tr -d '\\n')"`,
+    del = "printf 'status 0\\n'" } = {}) => {
+    for (const file of [log, input]) fs.rmSync(file, { force: true });
     const osascript = script(`${name}-osascript`, [
-      `cat > '${log}.osascript-in'`,
-      `n=$(cat '${log}.osascript-count' 2>/dev/null || echo 0); echo $((n + 1)) > '${log}.osascript-count'`,
-      `set -- ${statuses.join(" ")}; shift $n; printf 'status %s\\n' "$1"`,
+      'case "$5" in',
+      `  write) cat > '${input}'; printf 'status %s\\n' '${write}';;`,
+      `  read) ${read};;`,
+      `  delete) ${del};;`,
+      "esac",
     ].join("\n"));
-    const security = script(`${name}-security`, `case "$1" in find-generic-password) ${find};; esac; exit 0`);
-    return new MacKeychainStore("plus4u-login-test", security, osascript);
+    return new MacKeychainStore("plus4u-login-test", osascript);
   };
   const logged = () => fs.readFileSync(log, "utf8");
-  const calls = () => logged().split("\n").filter((line) => line.startsWith("ARGS"));
+  const ops = () => [...logged().matchAll(/\} (\w+) plus4u-login-test token$/gm)].map((m) => m[1]);
 
   test("a long keychain value travels whole on the stdin of osascript, never in argv", () => {
     const value = `{"token":"${"t".repeat(100000)}"}`;
-    fakeKeychain("long", [0]).write(value);
-    assert.equal(fs.readFileSync(`${log}.osascript-in`, "utf8"), value);
+    fakeKeychain("long").write(value);
+    assert.equal(fs.readFileSync(input, "utf8"), value);
     assert.match(logged(), /^ARGS -l JavaScript -e ObjC\.import/);
-    assert.match(logged(), /SecItemUpdate[\s\S]* plus4u-login-test token\n/);
+    assert.deepEqual(ops(), ["write", "read"]); // the read checks the write
     assert.doesNotMatch(logged(), /tttt/);
   });
 
-  test("a missing keychain item is created empty by security, then updated", () => {
-    fakeKeychain("missing", [-25300, 0]).write("value");
-    assert.equal(calls().filter((line) => line.startsWith("ARGS -l JavaScript")).length, 2);
-    assert.ok(calls().includes("ARGS add-generic-password -s plus4u-login-test -a token -w "), logged());
-    assert.doesNotMatch(logged(), /value/);
+  test("a keychain read decodes the data, and a missing item reads as null", () => {
+    const value = "{\"a\":\"\\u00e9\"} é";
+    const store = fakeKeychain("read");
+    store.write(value);
+    assert.equal(store.read(), value);
+    assert.equal(fakeKeychain("missing", { read: "printf 'status -25300\\n'" }).read(), null);
+    assert.throws(() => fakeKeychain("locked", { read: "printf 'status -25308\\n'" }).read(),
+      /Keychain read failed \(OSStatus -25308\)/);
   });
 
   test("a failed keychain write deletes the older entry", () => {
-    const store = fakeKeychain("failing", [-25293]);
-    assert.throws(() => store.write("value"), /SecItemUpdate failed \(OSStatus -25293\)/);
-    assert.ok(calls().includes("ARGS delete-generic-password -s plus4u-login-test -a token"), logged());
+    const store = fakeKeychain("failing", { write: "-25293" });
+    assert.throws(() => store.write("value"), /Keychain write failed \(OSStatus -25293\)/);
+    assert.deepEqual(ops(), ["write", "delete"]);
   });
 
   test("a keychain write that does not stick fails and deletes the entry", () => {
-    const store = fakeKeychain("ignored", [0], "printf 'older\\n'");
-    assert.throws(() => store.write("value"), /Keychain write failed/);
-    assert.ok(calls().includes("ARGS delete-generic-password -s plus4u-login-test -a token"), logged());
+    const older = Buffer.from("older").toString("base64");
+    const store = fakeKeychain("ignored", { read: `printf 'status 0 ${older}\\n'` });
+    assert.throws(() => store.write("value"), /^Error: Keychain write failed$/);
+    assert.deepEqual(ops(), ["write", "read", "delete"]);
+  });
+
+  test("deleting a missing keychain item is fine, another error is not", () => {
+    fakeKeychain("del-missing", { del: "printf 'status -25300\\n'" }).delete();
+    assert.throws(() => fakeKeychain("del-locked", { del: "printf 'status -25308\\n'" }).delete(),
+      /Keychain delete failed \(OSStatus -25308\)/);
   });
 
   test("osascript output never reaches the error message", () => {
     const value = "SECRET-TOKEN-VALUE";
-    const security = script("security-quiet", "exit 0");
     for (const body of ["cat >&2; exit 1", "cat; exit 0", "cat > /dev/null; kill -9 $$"]) {
       const osascript = script(`osascript-${body.length}`, body);
       let message = "";
       try {
-        new MacKeychainStore("plus4u-login-test", security, osascript).write(value);
+        new MacKeychainStore("plus4u-login-test", osascript).write(value);
       } catch (err) {
         message = String(err.message);
       }
