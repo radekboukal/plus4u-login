@@ -190,11 +190,11 @@ describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }
 
   // A fake osascript that keeps its stdin and answers with the given SecItemUpdate
   // statuses in turn; a fake security whose find-generic-password prints `find`.
-  const fakeKeychain = (name, statuses, find = `cat '${log}.stdin'; printf '\\n'`) => {
-    for (const file of [log, `${log}.stdin`, `${log}.count`]) fs.rmSync(file, { force: true });
+  const fakeKeychain = (name, statuses, find = `cat '${log}.osascript-in'; printf '\\n'`) => {
+    for (const file of [log, `${log}.osascript-in`, `${log}.osascript-count`]) fs.rmSync(file, { force: true });
     const osascript = script(`${name}-osascript`, [
-      `cat > '${log}.stdin'`,
-      `n=$(cat '${log}.count' 2>/dev/null || echo 0); echo $((n + 1)) > '${log}.count'`,
+      `cat > '${log}.osascript-in'`,
+      `n=$(cat '${log}.osascript-count' 2>/dev/null || echo 0); echo $((n + 1)) > '${log}.osascript-count'`,
       `set -- ${statuses.join(" ")}; shift $n; printf 'status %s\\n' "$1"`,
     ].join("\n"));
     const security = script(`${name}-security`, `case "$1" in find-generic-password) ${find};; esac; exit 0`);
@@ -206,7 +206,7 @@ describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }
   test("a long keychain value travels whole on the stdin of osascript, never in argv", () => {
     const value = `{"token":"${"t".repeat(100000)}"}`;
     fakeKeychain("long", [0]).write(value);
-    assert.equal(fs.readFileSync(`${log}.stdin`, "utf8"), value);
+    assert.equal(fs.readFileSync(`${log}.osascript-in`, "utf8"), value);
     assert.match(logged(), /^ARGS -l JavaScript -e ObjC\.import/);
     assert.match(logged(), /SecItemUpdate[\s\S]* plus4u-login-test token\n/);
     assert.doesNotMatch(logged(), /tttt/);

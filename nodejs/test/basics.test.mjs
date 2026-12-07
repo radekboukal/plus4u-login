@@ -9,7 +9,7 @@ import {
 import { MODULE_URL, b64url, makeJwt, runNode } from "./helpers.mjs";
 
 test("version and defaults", () => {
-  assert.equal(VERSION, "1.0.0");
+  assert.equal(VERSION, "1.0.1");
   assert.equal(CONFIG.scope, "openid https:// http://localhost");
   assert.ok(!CONFIG.uri.endsWith("/"));
   assert.ok(Object.isFrozen(CONFIG));
