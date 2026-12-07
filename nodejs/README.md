@@ -15,7 +15,7 @@ commands, options, exit codes and configuration. The differences are listed in
 | OS | Node.js | Secret store (for the cache) | Notes |
 |---|---|---|---|
 | Windows | 22.15+ | Credential Manager, through the built-in Windows PowerShell 5.1 | Without PowerShell in Full Language Mode (AppLocker, WDAC), the tool works but signs in on every call. |
-| macOS | 22.15+ | Keychain, through `/usr/bin/security` | The keychain may ask once before one tool reads an item the other tool wrote. |
+| macOS | 22.15+ | Keychain, through `/usr/bin/security` and `/usr/bin/osascript` | The keychain may ask once before one tool reads an item the other tool wrote. |
 | Linux | 22.15+ | Secret Service through `secret-tool` (`apt install libsecret-tools` or `dnf install libsecret`) | Needs a desktop session (D-Bus). Without `secret-tool` it works, but signs in on every call. |
 
 Nothing needs to be installed: there is no `npm install` step.
@@ -108,7 +108,7 @@ layout and the lock must therefore change in both tools in the same release.
 | Windows cache access | Each read or write starts Windows PowerShell 5.1 (about 0.5 s), which calls Credential Manager through P/Invoke. The script and the token travel only over the process's command line (script) and pipes (token); the token is never on a command line. |
 | Windows event log | PowerShell records the helper script as a suspicious script block (event 4104, level Warning, `Microsoft-Windows-PowerShell/Operational`) on every run, even without a logging policy. The event never contains the token. Security monitoring that collects these events will see it. |
 | Constrained Language Mode | Under AppLocker or WDAC, PowerShell refuses the helper and the Node tool runs without a cache, with a warning. |
-| macOS cache | Through `/usr/bin/security`. An item written by one tool trusts that tool's program, so the keychain may ask once when the other tool reads it. The Node tool caches only values up to about 2000 bytes there (`security -i` reads at most 4095 characters per line), so a token longer than about 1850 characters is not cached. The Python tool has no such limit. |
+| macOS cache | Reads and deletes through `/usr/bin/security`. A write replaces the item's data through a short JavaScript for Automation script in `/usr/bin/osascript` that calls `SecItemUpdate`, with the value as bytes on its stdin; a missing item is first created empty by `/usr/bin/security`. An item created by one tool trusts that tool's program (`/usr/bin/security` for the Node tool), so the keychain may ask once when the other tool reads it. There is no length limit. A write that fails deletes the older entry. |
 | Callback port on Windows | Not bound with `SO_EXCLUSIVEADDRUSE`. PKCE and the `state` check keep a code taken by another process useless. |
 | Isolation | Node.js always honours `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS`; there is no equivalent of `python -I`. The tool warns when `NODE_OPTIONS` is set. |
 | Certificates | The system store (`tls.getCACertificates("system")`) plus `NODE_EXTRA_CA_CERTS`. |
@@ -121,7 +121,7 @@ layout and the lock must therefore change in both tools in the same release.
 | `Refusing to write the token: stdout must be a pipe ...` | Capture the output, or call `getToken()`. |
 | `Warning: cannot read the token cache (Windows Credential Manager): PowerShell runs in Constrained Language Mode` | AppLocker or WDAC restricts PowerShell. The tool signs in on every call. |
 | `Warning: cannot read the token cache ...: the credential cache is locked by another process` | Another process held the cache lock for more than 15 s. Run it again. |
-| `Warning: the token was not cached (macOS Keychain): value too long for security -i ...` | On macOS the Node tool caches only values up to about 2000 bytes, which is a token of about 1850 characters. A longer token works but signs in on every call. The Python tool has no such limit. |
+| `Warning: the token was not cached (macOS Keychain): ...` | The keychain refused the write, for example because it is locked or you denied access. The older cached token is deleted, so the next call signs in again. |
 | `Warning: no OS secret store found; the token is not cached. Install secret-tool to cache it.` | Linux without `secret-tool`. |
 | `Browser login timed out`, `Invalid OAuth state`, `Sign-in failed: ...`, `HTTP 3xx from ...`, `Cannot reach ...`, issuer and client errors | As in the [Python README](../README.md#troubleshooting). |
 

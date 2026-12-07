@@ -27,7 +27,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.1";
 
 // --------------------------------------------------------------------------------------
 // Configuration

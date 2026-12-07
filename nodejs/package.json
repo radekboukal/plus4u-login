@@ -1,6 +1,6 @@
 {
   "name": "plus4u-login-node",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Interactive Plus4U login that hands a token to your application (Node.js variant).",
   "type": "module",

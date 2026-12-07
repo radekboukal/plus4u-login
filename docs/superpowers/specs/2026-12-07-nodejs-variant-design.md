@@ -28,7 +28,7 @@ repository.
 | Runtime | Node.js 22.15 or newer | `tls.getCACertificates('system')` exists from 22.15. Node 20 is out of support. |
 | Module format | ES module, one file `nodejs/plus4u-login.mjs`, no top-level `await` | Node 22.12+ can then also `require()` it. |
 | Dependencies | **None.** Node.js standard library only; tests use `node:test` | Like the Python tool. |
-| Secret store | Windows: a Windows PowerShell 5.1 helper. macOS: `/usr/bin/security`. Linux: `secret-tool` | Node has no FFI. These are the stores the Python tool uses. |
+| Secret store | Windows: a Windows PowerShell 5.1 helper. macOS: `/usr/bin/security`, and `/usr/bin/osascript` for writes. Linux: `secret-tool` | Node has no FFI. These are the stores the Python tool uses. |
 | Cache | **Shared with the Python tool:** the same entries, format and Windows lock | One sign-in serves both tools. |
 
 ### Consequences of the shared cache
@@ -218,27 +218,35 @@ told.
 - Without `LOCALAPPDATA` the store throws
   `LOCALAPPDATA is unavailable for the credential cache lock`, as in Python.
 
-#### macOS: `/usr/bin/security`
+#### macOS: `/usr/bin/security` and `/usr/bin/osascript`
 
 - **Read:** `security find-generic-password -s <service> -a <account> -w`. Exit 44
   means not found. One trailing newline is removed.
-- **Write:** `security -i` with one stdin line,
-  `add-generic-password -U -s <service> -a <account> -X <hex of the UTF-8 value>`.
-  The value is never in argv. `security -i` does not report the result of a
-  command through its exit code, so the write is read back and compared. A
-  mismatch fails with a fixed `Keychain write failed`; the stderr of
-  `security -i` may echo the command line and never goes into a message.
-- **Length limit:** `security -i` reads each line into a 4096-byte buffer
-  (readline stops after 4095 characters) and runs the rest as the next command,
-  so a long value would be cut and `-U` could overwrite the shared entry with
-  garbage. A line of 4095 bytes or more, newline included, is refused before
-  anything runs (`value too long for security -i`). The Node tool therefore
-  caches on macOS only values up to about 2000 bytes; a longer token is not
-  cached and the caller gets a warning. The Python tool has no such limit.
+- **Write:** `osascript -l JavaScript -e <script> <service> <account>` with the
+  UTF-8 bytes of the value on stdin. The script (`KEYCHAIN_UPDATE_JXA`) reads stdin
+  into an `NSData` and calls `SecItemUpdate` with `kSecClassGenericPassword`,
+  the service and the account, changing only `kSecValueData`; it prints
+  `status <OSStatus>`. The value never becomes a string, an argument, an
+  environment variable or a file, so no length limit applies. The stored bytes
+  are those of the Python tool (`SecKeychainAddGenericPassword` /
+  `SecKeychainItemModifyAttributesAndData` with the UTF-8 value).
+- **Missing item:** on `errSecItemNotFound` (-25300),
+  `security add-generic-password -s <service> -a <account> -w ""` creates it
+  empty, so it trusts `/usr/bin/security` like the items of version 1.0.0 and
+  reads do not ask; exit 45 (another process created it) is fine. Then the
+  update runs again.
+- **Check:** any other status fails with `SecItemUpdate failed (OSStatus N)`.
+  The write is then read back and compared; a mismatch fails with a fixed
+  `Keychain write failed`. The helper's stderr never goes into a message.
+- **Failed write:** the entry is deleted, so no older value (perhaps another
+  identity's token) stays behind, and the error is reported.
+- **History:** version 1.0.0 wrote through `security -i` with
+  `add-generic-password -U ... -X <hex>` on stdin. `security -i` reads each
+  line into a 4096-byte buffer and runs the rest as the next command, so values
+  over about 2000 bytes had to be refused and were not cached.
 - **Delete:** `security delete-generic-password -s <service> -a <account>`. Exit 44
   is fine.
-- The service name must match `^[A-Za-z0-9._-]+$`, so it cannot change the
-  command line given to `security -i`.
+- The service name must match `^[A-Za-z0-9._-]+$`.
 - Without `/usr/bin/security`, there is no store and the tool warns
   `the OS secret store is not usable (security not found)`.
 
@@ -359,7 +367,10 @@ mirrors the Python suite:
     - a writer waiting for a lock held by another process,
     - the helper script without double quotes or line breaks,
     - a lock path with non-ASCII characters.
-  - macOS: the read-back check of a write.
+  - macOS, with fake `security` and `osascript` programs: a 100 kB value
+    whole on stdin and never in argv, a missing item created empty and then
+    updated, a failed or unchecked write deleting the entry, and helper output
+    never reaching an error message.
 - **Interoperability with Python** (when `PLUS4U_TEST_PYTHON` names a Python
   executable): a short and a chunk-sized token, written by Node and read by
   `plus4u_login.read_cache`, and the other way round.
@@ -381,7 +392,7 @@ A `node` job matrix in `.github/workflows/tests.yml`, actions pinned by commit:
 |---|---|---|---|---|
 | Windows | windows-latest | 24 | windows | yes |
 | Windows, minimum Node | windows-latest | 22.15.0 | windows | no |
-| macOS | macos-latest | 24 | macos (temporary keychain) | no: the keychain would ask across tools |
+| macOS | macos-latest | 24 | macos (temporary keychain) | yes: each shared item is created first with access for any application, so no dialog can block |
 | Linux | ubuntu-latest | 24 | secret-tool (gnome-keyring under `dbus-run-session`) | yes |
 | Linux, no store, minimum Node | ubuntu-22.04 | 22.15.0 | none | no |
 
