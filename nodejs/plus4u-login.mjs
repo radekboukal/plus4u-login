@@ -595,3 +595,112 @@ export async function getMetadata(deps = {}) {
   }
   return meta;
 }
+
+// --------------------------------------------------------------------------------------
+// Loopback callback: 127.0.0.1 and ::1 on the same port
+// --------------------------------------------------------------------------------------
+
+function reply(res, status, text) {
+  const body = Buffer.from(`<html><body><h2>${text}</h2></body></html>`, "utf8");
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+function sameState(value, expected) {
+  const given = Buffer.from(value, "utf8");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+/** Nothing is logged: the request line holds the authorization code. */
+function handleCallback(cb, req, res) {
+  const url = req.url ?? "";
+  const queryAt = url.indexOf("?");
+  const pathname = queryAt === -1 ? url : url.slice(0, queryAt);
+  if (req.method !== "GET" || pathname !== "/") {
+    reply(res, 404, "Not found");
+    return;
+  }
+  const params = new URLSearchParams(queryAt === -1 ? "" : url.slice(queryAt + 1));
+  const states = params.getAll("state");
+  if (states.length !== 1 || !sameState(states[0], cb.state)) {
+    reply(res, 400, "Invalid OAuth state");
+    return;
+  }
+  const codes = params.getAll("code");
+  let status;
+  let text;
+  if (cb.done) {
+    [status, text] = [404, "Not found"];
+  } else if (codes.length === 1 && codes[0].trim()) {
+    cb.code = codes[0];
+    [status, text] = [200, "Login successful. You can close this window."];
+  } else if (params.has("error") || params.has("uuAppErrorMap")) {
+    const detail = ["error", "error_description", "uuAppErrorMap"].filter((k) => params.has(k)).map((k) => params.get(k)).join(" ");
+    cb.error = `Sign-in failed: ${printable(detail)}`;
+    [status, text] = [400, "Authentication failed"];
+  } else {
+    [status, text] = [400, "Missing authorization result"];
+  }
+  if (!cb.done && (cb.code || cb.error)) {
+    cb.done = true;
+    cb.resolve();
+  }
+  // Replied only after the result is recorded: a browser that hangs up early cannot lose it.
+  reply(res, status, text);
+}
+
+function createCallbackServer(cb) {
+  // Each connection gets 10 s, so an idle browser preconnect cannot block the callback.
+  const server = http.createServer({
+    requestTimeout: CALLBACK_CONNECTION_TIMEOUT_MS,
+    headersTimeout: CALLBACK_CONNECTION_TIMEOUT_MS,
+    keepAliveTimeout: 1000,
+  }, (req, res) => handleCallback(cb, req, res));
+  server.setTimeout(CALLBACK_CONNECTION_TIMEOUT_MS, (socket) => socket.destroy());
+  return server;
+}
+
+export function listenOn(server, host, port) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen({ host, port, exclusive: true }, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
+/** Listens on 127.0.0.1 and, when IPv6 exists, ::1 on the same port, so no other local
+ *  user can take the ::1 side of http://localhost:<port> and receive the code. */
+export async function startCallback(state, { listen = listenOn } = {}) {
+  const cb = { state: Buffer.from(state, "utf8"), code: null, error: null, done: false };
+  cb.promise = new Promise((resolve) => { cb.resolve = resolve; });
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const v4 = createCallbackServer(cb);
+    await listen(v4, "127.0.0.1", 0);
+    const { port } = v4.address();
+    const v6 = createCallbackServer(cb);
+    try {
+      await listen(v6, "::1", port);
+      return { port, cb, servers: [v4, v6] };
+    } catch (err) {
+      if (err.code === "EADDRINUSE" || err.code === "EACCES") {
+        v4.close(); // ::1:<port> is taken by someone else: pick another port
+        continue;
+      }
+      return { port, cb, servers: [v4] }; // no IPv6 loopback on this machine
+    }
+  }
+  throw new LoginError("Could not reserve a loopback port for the sign-in callback");
+}
+
+export function stopCallback(servers) {
+  for (const server of servers) {
+    server.closeAllConnections();
+    server.close();
+  }
+}
