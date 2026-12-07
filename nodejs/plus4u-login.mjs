@@ -146,3 +146,310 @@ export function jwtClaims(token) {
   if (!claims) throw new LoginError("The token is not a valid JWT");
   return claims;
 }
+
+// --------------------------------------------------------------------------------------
+// OS secret stores, shared with plus4u_login.py. Each has name, read() -> string|null,
+// write(string), delete(); errors throw. A secret travels to a child process only through
+// stdin and back only through stdout, never in argv or the environment.
+// --------------------------------------------------------------------------------------
+
+const STORE_TIMEOUT_MS = 120 * 1000; // leaves time to answer a keyring unlock prompt
+
+function runChild(file, args, input, what) {
+  const result = spawnSync(file, args, {
+    input, encoding: "utf8", timeout: STORE_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) throw new Error(`${what} failed: ${errorText(result.error)}`);
+  return result;
+}
+
+/** Windows PowerShell 5.1 script that reads, writes and deletes generic credentials under
+ *  the cache lock. One line, no double quotes, no cmdlets: only .NET types, so neither
+ *  profiles nor modules are loaded. Input: line 1 is the lock path as base64 of UTF-16LE,
+ *  then "R <target>", "W <target> <base64 blob>" or "D <target>" per line. Output: per R,
+ *  "+<base64 blob>" or "-" when missing. Exit 1 error (message on stderr, codes only),
+ *  2 unknown operation, 4 Constrained Language Mode. */
+export const POWERSHELL_HELPER = [
+  "$ErrorActionPreference = 'Stop';",
+  "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 4 };",
+  "$M = [Runtime.InteropServices.Marshal]; $p = [IntPtr]::Size;",
+  "$ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('P4ULoginNative'), [Reflection.Emit.AssemblyBuilderAccess]::Run);",
+  "$tb = $ab.DefineDynamicModule('P4ULoginNative').DefineType('P4ULogin.Native', 'Public,Class,Sealed,Abstract');",
+  "$di = [Runtime.InteropServices.DllImportAttribute]; $ctor = $di.GetConstructor([Type[]]@([string]));",
+  "$fields = [Reflection.FieldInfo[]]@($di.GetField('SetLastError'), $di.GetField('CharSet'), $di.GetField('ExactSpelling'));",
+  "$values = [object[]]@($true, [Runtime.InteropServices.CharSet]::Unicode, $true);",
+  "$ops = [Reflection.Emit.OpCodes]; $gle = $M.GetMethod('GetLastWin32Error');",
+  "$defs = @(@('CredReadW', [bool], [Type[]]@([string], [int], [int], [IntPtr].MakeByRefType())), @('CredWriteW', [bool], [Type[]]@([IntPtr], [int])), @('CredDeleteW', [bool], [Type[]]@([string], [int], [int])), @('CredFree', [void], [Type[]]@([IntPtr])));",
+  "foreach ($d in $defs) {",
+  "$pm = $tb.DefineMethod($d[0], [Reflection.MethodAttributes]'Public,Static,PinvokeImpl', $d[1], $d[2]);",
+  "$pm.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ctor, [object[]]@('advapi32.dll'), $fields, $values));",
+  "if ($d[1] -eq [bool]) { $wm = $tb.DefineMethod($d[0] + 'Err', [Reflection.MethodAttributes]'Public,Static', [int], $d[2]); $il = $wm.GetILGenerator(); $ok = $il.DefineLabel(); for ($i = 0; $i -lt $d[2].Length; $i++) { $il.Emit($ops::Ldarg_S, [byte]$i) }; $il.Emit($ops::Call, $pm); $il.Emit($ops::Brtrue_S, $ok); $il.Emit($ops::Call, $gle); $il.Emit($ops::Ret); $il.MarkLabel($ok); $il.Emit($ops::Ldc_I4_0); $il.Emit($ops::Ret) }",
+  "};",
+  "$N = $tb.CreateType();",
+  "$lockPath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadLine()));",
+  "[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath));",
+  "$lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite);",
+  "try {",
+  "$sw = [Diagnostics.Stopwatch]::StartNew();",
+  "while ($true) { try { $lock.Lock(0, 1); break } catch [IO.IOException] { if ($sw.ElapsedMilliseconds -gt 15000) { [Console]::Error.Write('the credential cache is locked by another process'); exit 1 }; [Threading.Thread]::Sleep(50) } };",
+  "try {",
+  "while ($null -ne ($line = [Console]::In.ReadLine())) {",
+  "if ($line.Length -eq 0) { continue };",
+  "$parts = $line.Split([char]32); $op = $parts[0]; $target = $parts[1];",
+  "if ($op -ceq 'R') {",
+  "$ptr = [IntPtr]::Zero; $e = $N::CredReadWErr($target, 1, 0, [ref]$ptr);",
+  "if ($e -eq 1168) { [Console]::Out.WriteLine('-'); continue };",
+  "if ($e -ne 0) { [Console]::Error.Write('CredReadW failed: ' + $e); exit 1 };",
+  "try { $size = $M::ReadInt32($ptr, 16 + 2 * $p); $bytes = [byte[]]::new($size); if ($size -gt 0) { $M::Copy($M::ReadIntPtr($ptr, 16 + 3 * $p), $bytes, 0, $size) }; [Console]::Out.WriteLine('+' + [Convert]::ToBase64String($bytes)) } finally { $N::CredFree($ptr) }",
+  "} elseif ($op -ceq 'W') {",
+  // CREDENTIALW: Type at 4, TargetName at 8, CredentialBlobSize at 16+2p, CredentialBlob at
+  // 16+3p, Persist at 16+4p, UserName at 24+6p, size 24+7p (p = pointer size). Type 1 is
+  // generic, Persist 2 is local machine (does not roam), as in plus4u_login.py.
+  "$bytes = [Convert]::FromBase64String($parts[2]); $size = 24 + 7 * $p;",
+  "$cred = $M::AllocHGlobal($size); $blob = $M::AllocHGlobal([Math]::Max(1, $bytes.Length)); $t = $M::StringToHGlobalUni($target); $u = $M::StringToHGlobalUni('token');",
+  "try {",
+  "for ($i = 0; $i -lt $size; $i += 4) { $M::WriteInt32($cred, $i, 0) };",
+  "$M::Copy($bytes, 0, $blob, $bytes.Length);",
+  "$M::WriteInt32($cred, 4, 1); $M::WriteIntPtr($cred, 8, $t); $M::WriteInt32($cred, 16 + 2 * $p, $bytes.Length); $M::WriteIntPtr($cred, 16 + 3 * $p, $blob); $M::WriteInt32($cred, 16 + 4 * $p, 2); $M::WriteIntPtr($cred, 24 + 6 * $p, $u);",
+  "$e = $N::CredWriteWErr($cred, 0); if ($e -ne 0) { [Console]::Error.Write('CredWriteW failed: ' + $e); exit 1 }",
+  "} finally { for ($i = 0; $i -lt $bytes.Length; $i++) { $M::WriteByte($blob, $i, 0) }; [Array]::Clear($bytes, 0, $bytes.Length); $M::FreeHGlobal($blob); $M::FreeHGlobal($cred); $M::FreeHGlobal($t); $M::FreeHGlobal($u) }",
+  "} elseif ($op -ceq 'D') {",
+  "$e = $N::CredDeleteWErr($target, 1, 0); if ($e -ne 0 -and $e -ne 1168) { [Console]::Error.Write('CredDeleteW failed: ' + $e); exit 1 }",
+  "} else { [Console]::Error.Write('unknown operation'); exit 2 }",
+  "}",
+  "} finally { $lock.Unlock(0, 1) }",
+  "} finally { $lock.Dispose() }",
+].join(" ");
+
+function powershellPath(env = process.env) {
+  return path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/** Runs the helper once: all ops happen under the cache lock. One entry per "R" op:
+ *  the blob, or null when the credential does not exist. */
+export function runCredentialHelper(lockPath, ops) {
+  const input = `${[Buffer.from(lockPath, "utf16le").toString("base64"), ...ops].join("\n")}\n`;
+  const result = runChild(powershellPath(),
+    ["-NoProfile", "-NonInteractive", "-NoLogo", "-Command", POWERSHELL_HELPER], input, "PowerShell credential helper");
+  if (result.status === 4) throw new Error("PowerShell runs in Constrained Language Mode");
+  if (result.status !== 0) {
+    throw new Error(printable(result.stderr.trim()) || `PowerShell credential helper exited with ${result.status}`);
+  }
+  return result.stdout.split(/\r?\n/).filter(Boolean).map((line) => (line === "-" ? null : Buffer.from(line.slice(1), "base64")));
+}
+
+const UTF16 = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: true });
+
+function decodeUtf16(bytes) {
+  if (bytes === null) return null;
+  try {
+    return UTF16.decode(bytes);
+  } catch {
+    return null; // corrupt entry: treat as missing
+  }
+}
+
+/** Generic credentials in Windows Credential Manager (DPAPI-encrypted per user), in the
+ *  layout of plus4u_login.py. A credential holds at most 2560 bytes of UTF-16, so a longer
+ *  value is split into "<service>/token/1..N" and the main entry holds
+ *  {"chunks": N, "sha256": "<of the value>"}. Each call is one helper run under the lock
+ *  that plus4u_login.py also takes. The digest detects incomplete writes. */
+export class WindowsStore {
+  static LIMIT_BYTES = 2560;
+  static CHUNK_UNITS = 1200; // UTF-16 code units per chunk (2400 bytes)
+  static MAX_CHUNKS = 64; // bounds reading a tampered index
+
+  constructor(service, lockPath = process.env.LOCALAPPDATA
+    ? path.win32.join(process.env.LOCALAPPDATA, "plus4u-login", "cache.lock") : null) {
+    this.name = "Windows Credential Manager";
+    this.service = service;
+    this.lockPath = lockPath;
+  }
+
+  target(part) {
+    const base = `${this.service}/${ACCOUNT}`;
+    return part ? `${base}/${part}` : base;
+  }
+
+  #run(ops) {
+    if (!this.lockPath) throw new Error("LOCALAPPDATA is unavailable for the credential cache lock");
+    return runCredentialHelper(this.lockPath, ops);
+  }
+
+  #write(part, value) {
+    return `W ${this.target(part)} ${Buffer.from(value, "utf16le").toString("base64")}`;
+  }
+
+  #deleteFrom(first) {
+    const ops = [];
+    for (let i = first; i <= WindowsStore.MAX_CHUNKS; i += 1) ops.push(`D ${this.target(i)}`);
+    return ops;
+  }
+
+  static digest(value) {
+    return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+  }
+
+  /** The index exactly as Python's json.dumps writes it. */
+  static index(count, value) {
+    return `{"chunks": ${count}, "sha256": "${WindowsStore.digest(value)}"}`;
+  }
+
+  /** Parts of at most CHUNK_UNITS UTF-16 code units; a surrogate pair is never cut. */
+  static split(value) {
+    const parts = [];
+    let current = "";
+    for (const char of value) {
+      if (current.length + char.length > WindowsStore.CHUNK_UNITS) {
+        parts.push(current);
+        current = "";
+      }
+      current += char;
+    }
+    parts.push(current);
+    return parts;
+  }
+
+  read() {
+    const ops = [`R ${this.target()}`];
+    for (let i = 1; i <= WindowsStore.MAX_CHUNKS; i += 1) ops.push(`R ${this.target(i)}`);
+    const values = this.#run(ops).map(decodeUtf16);
+    const raw = values[0];
+    const chunks = jsonDict(raw)?.chunks;
+    const count = Number.isInteger(chunks) && chunks > 0 && chunks <= WindowsStore.MAX_CHUNKS ? chunks : 0;
+    if (!count) return raw;
+    const parts = values.slice(1, count + 1);
+    if (parts.some((part) => part === null)) return null;
+    const value = parts.join("");
+    return jsonDict(raw).sha256 === WindowsStore.digest(value) ? value : null;
+  }
+
+  write(value) {
+    const ops = [];
+    let count = 0;
+    if (Buffer.byteLength(value, "utf16le") <= WindowsStore.LIMIT_BYTES) {
+      ops.push(this.#write(undefined, value));
+    } else {
+      const parts = WindowsStore.split(value);
+      if (parts.length > WindowsStore.MAX_CHUNKS) throw new Error("value too large for Credential Manager");
+      count = parts.length;
+      parts.forEach((part, i) => ops.push(this.#write(i + 1, part)));
+      ops.push(this.#write(undefined, WindowsStore.index(count, value)));
+    }
+    // Every part above the new count goes, without trusting an index that may be lost.
+    this.#run([...ops, ...this.#deleteFrom(count + 1)]);
+  }
+
+  delete() {
+    this.#run([`D ${this.target()}`, ...this.#deleteFrom(1)]);
+  }
+}
+
+const SAFE_SERVICE = /^[A-Za-z0-9._-]+$/;
+
+/** Generic password in the user's default keychain through /usr/bin/security. The value
+ *  goes in as hex on the stdin of "security -i", never in argv. */
+export class MacKeychainStore {
+  constructor(service, exe = "/usr/bin/security") {
+    // The name is part of the command line that "security -i" reads.
+    if (!SAFE_SERVICE.test(service)) throw new Error(`unsafe keychain service name: ${printable(service)}`);
+    this.name = "macOS Keychain";
+    this.service = service;
+    this.exe = exe;
+  }
+
+  #run(args, input = "") {
+    return runChild(this.exe, args, input, `security ${args[0]}`);
+  }
+
+  read() {
+    const result = this.#run(["find-generic-password", "-s", this.service, "-a", ACCOUNT, "-w"]);
+    if (result.status === 44) return null; // errSecItemNotFound
+    if (result.status !== 0) throw new Error(`security find-generic-password failed: ${printable(result.stderr) || "no detail"}`);
+    return result.stdout.replace(/\n$/, "");
+  }
+
+  write(value) {
+    const hex = Buffer.from(value, "utf8").toString("hex");
+    const result = this.#run(["-i"], `add-generic-password -U -s ${this.service} -a ${ACCOUNT} -X ${hex}\n`);
+    // "security -i" does not report a failed command in its exit code: read it back.
+    if (this.read() !== value) throw new Error(`Keychain write failed: ${printable(result.stderr) || "no detail"}`);
+  }
+
+  delete() {
+    const result = this.#run(["delete-generic-password", "-s", this.service, "-a", ACCOUNT]);
+    if (result.status !== 0 && result.status !== 44) {
+      throw new Error(`security delete-generic-password failed: ${printable(result.stderr) || "no detail"}`);
+    }
+  }
+}
+
+/** Linux Secret Service (GNOME Keyring, KWallet) through the secret-tool command, as in
+ *  plus4u_login.py. */
+export class SecretToolStore {
+  constructor(service, exe) {
+    this.name = "Secret Service (secret-tool)";
+    this.exe = exe;
+    this.attrs = ["service", service, "account", ACCOUNT];
+  }
+
+  #run(action, extra = [], input = "") {
+    return runChild(this.exe, [action, ...extra, ...this.attrs], input, `secret-tool ${action}`);
+  }
+
+  #check(result, action) {
+    if (result.status !== 0) throw new Error(`secret-tool ${action} failed: ${printable(result.stderr) || "no detail"}`);
+  }
+
+  read() {
+    const result = this.#run("lookup");
+    if (result.status === 1 && !result.stderr.trim()) return null; // not found
+    this.#check(result, "lookup");
+    return result.stdout || null;
+  }
+
+  write(value) {
+    this.#check(this.#run("store", ["--label=plus4u-login token"], value), "store");
+  }
+
+  delete() {
+    const result = this.#run("clear");
+    if (result.status === 1 && !result.stderr.trim()) return; // nothing to clear
+    this.#check(result, "clear");
+  }
+}
+
+/** Like shutil.which, but only absolute PATH entries count: a relative entry would let the
+ *  current directory supply the executable. */
+export function findOnPath(name, env = process.env) {
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, name);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      if (fs.statSync(file).isFile()) return file;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
+/** True where the store is reached through the secret-tool command (Linux, other Unixes). */
+export function usesSecretTool() {
+  return process.platform !== "win32" && process.platform !== "darwin";
+}
+
+/** The platform's secret store, or null when there is none. */
+export function openStore(service = SERVICE) {
+  if (process.platform === "win32") return new WindowsStore(service);
+  if (process.platform === "darwin") {
+    if (!fs.existsSync("/usr/bin/security")) {
+      eprint("Warning: the OS secret store is not usable (security not found).");
+      return null;
+    }
+    return new MacKeychainStore(service);
+  }
+  const exe = findOnPath("secret-tool");
+  return exe ? new SecretToolStore(service, exe) : null;
+}
