@@ -16,7 +16,7 @@ test("version and defaults", () => {
 });
 
 test("printable drops control and format characters and limits the length", () => {
-  assert.equal(printable("a\u0000b\nc‮d e"), "abcd e");
+  assert.equal(printable("a\u0000b\nc\u202ed e"), "abcd e");
   assert.equal(printable("x".repeat(500)).length, 300);
   assert.equal(printable("😀".repeat(3), 2), "😀😀");
 });
