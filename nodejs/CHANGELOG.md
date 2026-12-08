@@ -18,7 +18,10 @@ All notable changes to the Node.js variant, `plus4u-login.mjs`. Versions follow
   1.0.0 trusts `/usr/bin/security`, so the first read after the upgrade asks
   once.
 - **A failed macOS keychain write no longer leaves the older entry**, which
-  could hold the token of another identity. The entry is deleted instead.
+  could hold the token of another identity. The entry is deleted when the
+  keychain allows it; the warning says when it could not be. A write is not
+  read back, as in plus4u_login.py, so a newer token that the Python tool
+  writes at the same moment is kept.
 
 ## 1.0.0 - 2026-12-07
 

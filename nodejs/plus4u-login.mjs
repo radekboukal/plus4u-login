@@ -155,13 +155,17 @@ export function jwtClaims(token) {
 
 const STORE_TIMEOUT_MS = 120 * 1000; // leaves time to answer a keyring unlock prompt
 
-function runChild(file, args, input, what) {
+function runChild(file, args, input, what, timeoutMs = STORE_TIMEOUT_MS) {
   const result = spawnSync(file, args, {
-    input, encoding: "utf8", timeout: STORE_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+    input, encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
   });
   // A child that exits early leaves spawnSync with both a status and an EPIPE error: the
   // status (and the child's message) matters more then.
-  if (result.error && result.status === null) throw new Error(`${what} failed: ${errorText(result.error)}`);
+  if (result.error && result.status === null) {
+    const err = new Error(`${what} failed: ${errorText(result.error)}`);
+    err.timedOut = result.error.code === "ETIMEDOUT";
+    throw err;
+  }
   return result;
 }
 
@@ -401,18 +405,19 @@ export const KEYCHAIN_JXA = [
  *  so the items the Node tool creates trust that one program and it reads them without a
  *  prompt. The value is never in argv. */
 export class MacKeychainStore {
-  constructor(service, osascript = "/usr/bin/osascript") {
+  constructor(service, osascript = "/usr/bin/osascript", timeoutMs = STORE_TIMEOUT_MS) {
     if (!SAFE_SERVICE.test(service)) throw new Error(`unsafe keychain service name: ${printable(service)}`);
     this.name = "macOS Keychain";
     this.service = service;
     this.osascript = osascript;
+    this.timeoutMs = timeoutMs;
   }
 
   /** {status, data} of one helper run. The helper's stderr never goes into a message: it
    *  is not supposed to hold the value, but nothing here depends on that. */
   #run(op, input = "") {
     const result = runChild(this.osascript, ["-l", "JavaScript", "-e", KEYCHAIN_JXA, op, this.service, ACCOUNT],
-      input, "osascript keychain helper");
+      input, "osascript keychain helper", this.timeoutMs);
     if (result.status !== 0) throw new Error(`osascript keychain helper exited with ${result.status ?? result.signal}`);
     const match = /^status (-?\d+)(?: ([A-Za-z0-9+/]*={0,2}))?\n?$/.exec(result.stdout);
     if (!match) throw new Error("osascript keychain helper returned unexpected output");
@@ -426,19 +431,38 @@ export class MacKeychainStore {
     return Buffer.from(data, "base64").toString("utf8");
   }
 
+  /** Like plus4u_login.py, a write trusts the status of the keychain call and reads
+   *  nothing back: there is no lock on macOS, and a read-back could see the other tool's
+   *  newer token and take it for a failed write. A read would also ask again for an item
+   *  that the other tool wrote last, unless the user chose "Always Allow". */
   write(value) {
+    let status;
     try {
-      const { status } = this.#run("write", value);
-      if (status !== 0) throw new Error(`Keychain write failed (OSStatus ${status})`);
-      if (this.read() !== value) throw new Error("Keychain write failed");
+      ({ status } = this.#run("write", value));
     } catch (err) {
-      // An older value must not stay: it may hold the token of another identity.
-      try {
-        this.delete();
-      } catch {
-        // the write error is the one to report
+      if (err.timedOut) {
+        // Most likely an unanswered keychain dialog: a delete would wait just as long.
+        err.message += "; the older entry was not deleted";
+      } else {
+        this.#deleteAfterFailedWrite(err);
       }
       throw err;
+    }
+    if (status !== 0) {
+      const err = new Error(`Keychain write failed (OSStatus ${status})`);
+      this.#deleteAfterFailedWrite(err);
+      throw err;
+    }
+  }
+
+  /** An older value must not stay: it may hold the token of another identity. When the
+   *  keychain refuses the delete too (locked, or the dialog denied), the message says so;
+   *  it never holds the value. */
+  #deleteAfterFailedWrite(err) {
+    try {
+      this.delete();
+    } catch (deleteErr) {
+      err.message += `; the older entry could not be deleted (${errorText(deleteErr)})`;
     }
   }
 

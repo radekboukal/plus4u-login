@@ -244,11 +244,17 @@ told.
   variable or a file, so no length limit applies. The stored bytes are those of
   the Python tool (`SecKeychainAddGenericPassword` /
   `SecKeychainItemModifyAttributesAndData` with the UTF-8 value). A status
-  other than 0 fails with `Keychain write failed (OSStatus N)`; then the value
-  is read back and compared, and a mismatch fails with a fixed
-  `Keychain write failed`.
+  other than 0 fails with `Keychain write failed (OSStatus N)`. As in the
+  Python tool, the write is not read back: macOS has no cache lock, so a
+  read-back could see a newer token that the Python tool wrote meanwhile, take
+  it for a failed write and delete it; a read would also ask again for an item
+  that the other tool wrote last unless the user chose "Always Allow".
 - **Failed write:** the entry is deleted, so no older value (perhaps another
-  identity's token) stays behind, and the error is reported.
+  identity's token) stays behind, and the error is reported. When the keychain
+  refuses the delete too (locked, dialog denied), the message adds
+  `the older entry could not be deleted (<delete error>)`. When the write timed
+  out (120 s, most likely an unanswered dialog), no delete is tried, since it
+  would wait as long, and the message adds `the older entry was not deleted`.
 - **Delete:** `SecItemDelete`; -25300 is fine.
 - The helper's stderr and unexpected output never go into a message; a helper
   that exits non-zero fails with `osascript keychain helper exited with N`.
@@ -382,9 +388,10 @@ mirrors the Python suite:
     - the helper script without double quotes or line breaks,
     - a lock path with non-ASCII characters.
   - macOS, with a fake `osascript`: a 100 kB value whole on stdin and never in
-    argv, the base64 read and a missing item, a failed or unchecked write
-    deleting the entry, a delete of a missing item, and helper output never
-    reaching an error message. Against the real keychain: a 20 000-byte value.
+    argv, the base64 read and a missing item, a failed write deleting the
+    entry and reporting a delete that fails too, a newer token of the other tool
+    written meanwhile kept, a timed-out write not followed by a delete, a delete
+    of a missing item, and helper output never reaching an error message. Against the real keychain: a 20 000-byte value.
 - **Interoperability with Python** (when `PLUS4U_TEST_PYTHON` names a Python
   executable): a short and a chunk-sized token, written by Node and read by
   `plus4u_login.read_cache`, and the other way round. On macOS the keychain

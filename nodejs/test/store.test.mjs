@@ -218,7 +218,7 @@ describe("fake osascript and secret-tool", { skip: isWindows && "needs /bin/sh" 
     fakeKeychain("long").write(value);
     assert.equal(fs.readFileSync(input, "utf8"), value);
     assert.match(logged(), /^ARGS -l JavaScript -e ObjC\.import/);
-    assert.deepEqual(ops(), ["write", "read"]); // the read checks the write
+    assert.deepEqual(ops(), ["write"]);
     assert.doesNotMatch(logged(), /tttt/);
   });
 
@@ -238,11 +238,32 @@ describe("fake osascript and secret-tool", { skip: isWindows && "needs /bin/sh" 
     assert.deepEqual(ops(), ["write", "delete"]);
   });
 
-  test("a keychain write that does not stick fails and deletes the entry", () => {
-    const older = Buffer.from("older").toString("base64");
-    const store = fakeKeychain("ignored", { read: `printf 'status 0 ${older}\\n'` });
-    assert.throws(() => store.write("value"), /^Error: Keychain write failed$/);
-    assert.deepEqual(ops(), ["write", "read", "delete"]);
+  test("a failed keychain write whose cleanup fails too says so", () => {
+    const store = fakeKeychain("all-locked", { write: "-25308", del: "printf 'status -25308\\n'" });
+    assert.throws(() => store.write("value"), {
+      message: "Keychain write failed (OSStatus -25308); "
+        + "the older entry could not be deleted (Keychain delete failed (OSStatus -25308))",
+    });
+    assert.deepEqual(ops(), ["write", "delete"]);
+  });
+
+  test("a newer token that the other tool wrote meanwhile is kept", () => {
+    // No lock on macOS: plus4u_login.py may write its token right after this write.
+    const theirs = Buffer.from("python-token").toString("base64");
+    const store = fakeKeychain("concurrent", { read: `printf 'status 0 ${theirs}\\n'` });
+    store.write("node-token");
+    assert.deepEqual(ops(), ["write"]);
+    assert.equal(store.read(), "python-token");
+  });
+
+  test("a keychain write that times out does not wait again for a delete", () => {
+    fs.rmSync(log, { force: true });
+    const osascript = script("osascript-hangs", "cat > /dev/null; exec sleep 10");
+    const started = Date.now();
+    assert.throws(() => new MacKeychainStore("plus4u-login-test", osascript, 500).write("SECRET-TOKEN-VALUE"),
+      (err) => /ETIMEDOUT; the older entry was not deleted$/.test(err.message) && !err.message.includes("SECRET"));
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(logged().split("\n").filter((line) => line.startsWith("ARGS")).length, 1);
   });
 
   test("deleting a missing keychain item is fine, another error is not", () => {

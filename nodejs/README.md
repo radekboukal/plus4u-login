@@ -121,7 +121,7 @@ layout and the lock must therefore change in both tools in the same release.
 | `Refusing to write the token: stdout must be a pipe ...` | Capture the output, or call `getToken()`. |
 | `Warning: cannot read the token cache (Windows Credential Manager): PowerShell runs in Constrained Language Mode` | AppLocker or WDAC restricts PowerShell. The tool signs in on every call. |
 | `Warning: cannot read the token cache ...: the credential cache is locked by another process` | Another process held the cache lock for more than 15 s. Run it again. |
-| `Warning: the token was not cached (macOS Keychain): ...` | The keychain refused the write, for example because it is locked or you denied access. The older cached token is deleted, so the next call signs in again. |
+| `Warning: the token was not cached (macOS Keychain): ...` | The keychain refused the write, for example because it is locked or you denied access. The older cached token is deleted when the keychain allows it; otherwise the message ends with `the older entry could not be deleted (...)`, or `the older entry was not deleted` after a dialog that nobody answered within 120 s. Run `logout` once the keychain is unlocked. |
 | `Warning: no OS secret store found; the token is not cached. Install secret-tool to cache it.` | Linux without `secret-tool`. |
 | `Browser login timed out`, `Invalid OAuth state`, `Sign-in failed: ...`, `HTTP 3xx from ...`, `Cannot reach ...`, issuer and client errors | As in the [Python README](../README.md#troubleshooting). |
 
