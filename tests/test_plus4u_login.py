@@ -510,6 +510,21 @@ class SecretToolMockTests(unittest.TestCase):
         self.assertEqual(stdin_text, "SECRET-VALUE")
         self.assertNotIn("SECRET-VALUE", " ".join(cmd))
 
+    def test_value_secret_tool_would_cut_is_refused_and_older_entry_cleared(self):
+        # secret-tool store reads at most 8192 bytes of stdin and stores them as if that were all.
+        calls, patch = self.run_with([(0, "", "")])
+        with patch:
+            m.SecretToolStore("/usr/bin/secret-tool").write("é" * 4096)  # exactly 8192 bytes
+        self.assertEqual(calls[0][0][1], "store")
+        calls, patch = self.run_with([(0, "", "")])
+        with patch, self.assertRaisesRegex(OSError, r"at most 8192 bytes; the value has 8193$"):
+            m.SecretToolStore("/usr/bin/secret-tool").write("x" * 8193)
+        self.assertEqual([cmd[1] for cmd, _, _ in calls], ["clear"])
+        calls, patch = self.run_with([(1, "", "locked collection")])
+        with patch, self.assertRaisesRegex(
+                OSError, r"the value has 8193; the older entry could not be deleted \(.*locked collection\)$"):
+            m.SecretToolStore("/usr/bin/secret-tool").write("x" * 8193)
+
     def test_lookup_results(self):
         calls, patch = self.run_with([(1, "", ""), (0, '{"x":1}\n', ""), (1, "", "Cannot autolaunch D-Bus")])
         store = m.SecretToolStore("/usr/bin/secret-tool")

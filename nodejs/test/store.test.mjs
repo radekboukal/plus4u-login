@@ -300,6 +300,22 @@ describe("fake osascript and secret-tool", { skip: isWindows && "needs /bin/sh" 
     assert.match(fs.readFileSync(log, "utf8"), /ARGS store --label=plus4u-login token service plus4u-login-test account token/);
   });
 
+  test("a value that secret-tool would cut is refused and the older entry is cleared", () => {
+    // secret-tool store reads at most 8192 bytes of stdin and stores them as if that were all.
+    fs.rmSync(log, { force: true });
+    const exe = script("st-limit", "cat > /dev/null");
+    new SecretToolStore("plus4u-login-test", exe).write("é".repeat(4096)); // exactly 8192 bytes
+    assert.match(logged(), /^ARGS store /);
+    fs.rmSync(log, { force: true });
+    assert.throws(() => new SecretToolStore("plus4u-login-test", exe).write("x".repeat(8193)),
+      { message: "secret-tool stores at most 8192 bytes; the value has 8193" });
+    assert.deepEqual(logged().split("\n").filter(Boolean).map((line) => line.split(" ")[1]), ["clear"]);
+    const locked = script("st-limit-locked", "echo 'locked collection' >&2; exit 1");
+    assert.throws(() => new SecretToolStore("plus4u-login-test", locked).write("x".repeat(8193)),
+      { message: "secret-tool stores at most 8192 bytes; the value has 8193; "
+        + "the older entry could not be deleted (secret-tool clear failed: locked collection)" });
+  });
+
   test("secret-tool lookup results", () => {
     const found = script("st-found", "printf 'VALUE'");
     const missing = script("st-missing", "exit 1");

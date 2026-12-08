@@ -12,6 +12,15 @@ All notable changes to `plus4u_login.py`. Versions follow
   reads and writes the same entry, format and Windows lock. From now on a change
   to any of them must be made in both tools in the same release.
 
+### Fixed
+
+- **A value that `secret-tool` would cut is not stored.** `secret-tool store`
+  reads at most 8192 bytes of stdin, drops the rest and still exits 0. A longer
+  cache entry is now refused with `Warning: the token was not cached`, and the
+  older entry is deleted, so it is not returned in place of the new sign-in.
+  Until now such an entry was stored cut, read as missing, and every call signed
+  in again without saying why. Entries today are about 2 KB.
+
 ## 1.2.0 - 2026-12-06
 
 ### Changed
