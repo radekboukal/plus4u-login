@@ -367,7 +367,7 @@ Otherwise the tool signs in again and overwrites it.
 |---|---|---|
 | Windows | Credential Manager, generic credential `plus4u-login/token`, encrypted with DPAPI for your user, kept on this computer (does not roam) | Win32 `CredReadW` / `CredWriteW` / `CredDeleteW` via `ctypes`. A credential holds at most 2560 bytes, so a longer value is split into `plus4u-login/token/1..N` (at most 64 parts), and the main entry then holds `{"chunks": N, "sha256": "<digest of the value>"}`. An empty lock file in the user’s local application data serializes reads, writes and deletes across processes. The digest detects incomplete writes. |
 | macOS | Login keychain, generic password (service `plus4u-login`, account `token`) | `Security.framework` via `ctypes` (`SecKeychainFindGenericPassword`, `SecKeychainAddGenericPassword` and related functions). Writes and deletes look the item up without decrypting it, so they do not trigger a keychain prompt. |
-| Linux | Secret Service (GNOME Keyring, KWallet) | The `secret-tool` command from libsecret. The secret travels only over stdin/stdout, never in command-line arguments. Each call times out after 120 s, which leaves time to answer an unlock prompt. |
+| Linux | Secret Service (GNOME Keyring, KWallet) | The `secret-tool` command from libsecret. The secret travels only over stdin/stdout, never in command-line arguments. Each call times out after 120 s, which leaves time to answer an unlock prompt. `secret-tool store` keeps at most 8192 bytes of its input and still reports success, so a longer value is not stored: the write fails with a warning and the older entry is deleted. A cache entry today is about 2 KB. |
 | Linux without `secret-tool` | none | No cache, with a warning on stderr. Every call signs in. |
 
 On Windows, reads, writes and deletes of the cache are serialized between
@@ -417,7 +417,7 @@ python3 -I -m unittest discover -s tests -v
 | Cache | Reuse, provider and client binding, the 5-minute rule, corrupt, tampered or deeply nested entries, the shape of a token, and a store that refuses to read and write. |
 | Sign-in | The authorization request, an authorization endpoint that already has a query, waiting in short steps, PKCE with S256 and a fresh verifier each time, rejection of providers without advertised S256 support, the code exchange, the expiry rule, provider errors, the timeout, unusable token responses, non-HTTPS metadata, metadata of another issuer, a token of another issuer or for another client, control characters in the identity. |
 | CLI | Token to a pipe, a file refused, a cached second call, `status`, `logout`, a fake browser that prints junk and stays open, a process without stdout and stderr, and one where only stdin, stdout or stderr is missing. |
-| Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout. The command is mocked, so this runs on every OS. |
+| Linux `secret-tool` | Secret only on stdin, not found, D-Bus failure, timeout, a value over 8192 bytes. The command is mocked, so this runs on every OS. |
 | Callback server | No reverse DNS lookup on startup, port takeover on IPv4 and IPv6, another port when `::1` is taken, IPv4 alone, bad state, path and code, an idle preconnect, replay, provider errors, a browser that hangs up before the reply, no Python version in the reply. |
 | HTTP | Redirects refused, connection errors, HTTP errors, responses that are not a JSON object, HTTPS only, error summaries, Plus4U discovery. |
 

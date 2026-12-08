@@ -27,7 +27,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const VERSION = "1.0.1";
+export const VERSION = "1.0.2";
 
 // --------------------------------------------------------------------------------------
 // Configuration
@@ -154,6 +154,7 @@ export function jwtClaims(token) {
 // --------------------------------------------------------------------------------------
 
 const STORE_TIMEOUT_MS = 120 * 1000; // leaves time to answer a keyring unlock prompt
+const SECRET_TOOL_MAX_BYTES = 8192; // secret-tool store keeps only this much of stdin and still reports success
 
 function runChild(file, args, input, what, timeoutMs = STORE_TIMEOUT_MS) {
   const result = spawnSync(file, args, {
@@ -497,6 +498,18 @@ export class SecretToolStore {
   }
 
   write(value) {
+    const size = Buffer.byteLength(value, "utf8");
+    if (size > SECRET_TOOL_MAX_BYTES) {
+      // Storing it would keep a cut value. Clear the older entry, which may belong to
+      // another identity, so that it is not returned in place of this sign-in.
+      const err = new Error(`secret-tool stores at most ${SECRET_TOOL_MAX_BYTES} bytes; the value has ${size}`);
+      try {
+        this.delete();
+      } catch (deleteErr) {
+        err.message += `; the older entry could not be deleted (${errorText(deleteErr)})`;
+      }
+      throw err;
+    }
     this.#check(this.#run("store", ["--label=plus4u-login token"], value), "store");
   }
 

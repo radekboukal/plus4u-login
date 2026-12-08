@@ -77,6 +77,7 @@ TOKEN_BUFFER_S = 5 * 60          # a cached token must stay valid at least this 
 DEFAULT_TOKEN_EXPIRY_S = 60 * 60
 HTTP_TIMEOUT_S = 30
 SECRET_TOOL_TIMEOUT_S = 120      # leaves time to answer a keyring unlock prompt
+SECRET_TOOL_MAX_BYTES = 8192     # secret-tool store keeps only this much of stdin and still reports success
 
 
 class LoginError(Exception):
@@ -364,6 +365,16 @@ class SecretToolStore:
         return result.stdout or None
 
     def write(self, value: str) -> None:
+        size = len(value.encode("utf-8"))
+        if size > SECRET_TOOL_MAX_BYTES:
+            # Storing it would keep a cut value. Clear the older entry, which may belong to
+            # another identity, so that it is not returned in place of this sign-in.
+            message = f"secret-tool stores at most {SECRET_TOOL_MAX_BYTES} bytes; the value has {size}"
+            try:
+                self.delete()
+            except OSError as exc:
+                message += f"; the older entry could not be deleted ({exc})"
+            raise OSError(errno.EFBIG, message)
         self._check(self._run("store", "--label=plus4u-login token", stdin=value), "store")
 
     def delete(self) -> None:

@@ -4,6 +4,18 @@ All notable changes to the Node.js variant, `plus4u-login.mjs`. Versions follow
 [Semantic Versioning](https://semver.org/); the version is in `VERSION` and
 `node plus4u-login.mjs --version`.
 
+## 1.0.2 - 2026-12-08
+
+### Fixed
+
+- **A value that `secret-tool` would cut is not stored.** `secret-tool store`
+  reads at most 8192 bytes of stdin, drops the rest and still exits 0. A longer
+  cache entry is now refused with `Warning: the token was not cached`, and the
+  older entry is deleted, so it is not returned in place of the new sign-in.
+  Until now such an entry was stored cut, read as missing, and every call signed
+  in again without saying why. Entries today are about 2 KB. The same change is
+  in plus4u_login.py.
+
 ## 1.0.1 - 2026-12-07
 
 ### Fixed
