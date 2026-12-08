@@ -28,7 +28,7 @@ Commands:
 """
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 import argparse
 import base64
