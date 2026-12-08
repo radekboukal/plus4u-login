@@ -36,12 +36,15 @@ describe("store", { skip: skipStore || (EXPECTED === "none" && "no store expecte
   });
 
   test("large value roundtrip", () => {
+    // Larger than a Windows credential and than a command line of "security -i", which
+    // limited the macOS store of version 1.0.0 to about 2000 bytes.
     const value = "x".repeat(5000);
-    if (store.name === "macOS Keychain") {
-      // security -i reads only 4095 characters per line.
-      assert.throws(() => store.write(value), /value too long for security -i/);
-      return;
-    }
+    store.write(value);
+    assert.equal(store.read(), value);
+  });
+
+  test("a 20 000-byte value roundtrips in the macOS keychain", { skip: process.platform !== "darwin" && "macOS only" }, () => {
+    const value = `{"token":"${"y".repeat(20000)}"}`;
     store.write(value);
     assert.equal(store.read(), value);
   });
@@ -183,7 +186,7 @@ describe("Windows store", { skip: !isWindows && "Windows only" }, () => {
   });
 });
 
-describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }, () => {
+describe("fake osascript and secret-tool", { skip: isWindows && "needs /bin/sh" }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "p4u-fake-"));
   const log = path.join(dir, "log");
   const script = (name, body) => {
@@ -192,40 +195,96 @@ describe("fake security and secret-tool", { skip: isWindows && "needs /bin/sh" }
     return file;
   };
 
-  test("a keychain write that does not stick fails", () => {
-    const exe = script("security-ignores-writes", "cat > /dev/null; exit 0");
-    assert.throws(() => new MacKeychainStore("plus4u-login-test", exe).write("value"), /Keychain write failed/);
+  // A fake osascript: $5 is the operation. A write keeps its stdin and prints `write`'s
+  // status; a read runs `read`, by default the kept bytes as base64; a delete runs `del`.
+  const input = `${log}.osascript-in`;
+  const fakeKeychain = (name, { write = "0", read = `printf 'status 0 %s\\n' "$(base64 < '${input}' | tr -d '\\n')"`,
+    del = "printf 'status 0\\n'" } = {}) => {
+    for (const file of [log, input]) fs.rmSync(file, { force: true });
+    const osascript = script(`${name}-osascript`, [
+      'case "$5" in',
+      `  write) cat > '${input}'; printf 'status %s\\n' '${write}';;`,
+      `  read) ${read};;`,
+      `  delete) ${del};;`,
+      "esac",
+    ].join("\n"));
+    return new MacKeychainStore("plus4u-login-test", osascript);
+  };
+  const logged = () => fs.readFileSync(log, "utf8");
+  const ops = () => [...logged().matchAll(/\} (\w+) plus4u-login-test token$/gm)].map((m) => m[1]);
+
+  test("a long keychain value travels whole on the stdin of osascript, never in argv", () => {
+    const value = `{"token":"${"t".repeat(100000)}"}`;
+    fakeKeychain("long").write(value);
+    assert.equal(fs.readFileSync(input, "utf8"), value);
+    assert.match(logged(), /^ARGS -l JavaScript -e ObjC\.import/);
+    assert.deepEqual(ops(), ["write"]);
+    assert.doesNotMatch(logged(), /tttt/);
   });
 
-  test("a keychain value too long for security -i is refused before anything runs", () => {
+  test("a keychain read decodes the data, and a missing item reads as null", () => {
+    const value = "{\"a\":\"\\u00e9\"} é";
+    const store = fakeKeychain("read");
+    store.write(value);
+    assert.equal(store.read(), value);
+    assert.equal(fakeKeychain("missing", { read: "printf 'status -25300\\n'" }).read(), null);
+    assert.throws(() => fakeKeychain("locked", { read: "printf 'status -25308\\n'" }).read(),
+      /Keychain read failed \(OSStatus -25308\)/);
+  });
+
+  test("a failed keychain write deletes the older entry", () => {
+    const store = fakeKeychain("failing", { write: "-25293" });
+    assert.throws(() => store.write("value"), /Keychain write failed \(OSStatus -25293\)/);
+    assert.deepEqual(ops(), ["write", "delete"]);
+  });
+
+  test("a failed keychain write whose cleanup fails too says so", () => {
+    const store = fakeKeychain("all-locked", { write: "-25308", del: "printf 'status -25308\\n'" });
+    assert.throws(() => store.write("value"), {
+      message: "Keychain write failed (OSStatus -25308); "
+        + "the older entry could not be deleted (Keychain delete failed (OSStatus -25308))",
+    });
+    assert.deepEqual(ops(), ["write", "delete"]);
+  });
+
+  test("a newer token that the other tool wrote meanwhile is kept", () => {
+    // No lock on macOS: plus4u_login.py may write its token right after this write.
+    const theirs = Buffer.from("python-token").toString("base64");
+    const store = fakeKeychain("concurrent", { read: `printf 'status 0 ${theirs}\\n'` });
+    store.write("node-token");
+    assert.deepEqual(ops(), ["write"]);
+    assert.equal(store.read(), "python-token");
+  });
+
+  test("a keychain write that times out does not wait again for a delete", () => {
     fs.rmSync(log, { force: true });
-    const exe = script("security-never", "exit 0");
-    assert.throws(() => new MacKeychainStore("plus4u-login-test", exe).write("x".repeat(2100)),
-      /value too long for security -i/);
-    assert.equal(fs.existsSync(log), false);
+    const osascript = script("osascript-hangs", "cat > /dev/null; exec sleep 10");
+    const started = Date.now();
+    assert.throws(() => new MacKeychainStore("plus4u-login-test", osascript, 500).write("SECRET-TOKEN-VALUE"),
+      (err) => /ETIMEDOUT; the older entry was not deleted$/.test(err.message) && !err.message.includes("SECRET"));
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(logged().split("\n").filter((line) => line.startsWith("ARGS")).length, 1);
   });
 
-  test("security -i stderr never reaches the error message", () => {
+  test("deleting a missing keychain item is fine, another error is not", () => {
+    fakeKeychain("del-missing", { del: "printf 'status -25300\\n'" }).delete();
+    assert.throws(() => fakeKeychain("del-locked", { del: "printf 'status -25308\\n'" }).delete(),
+      /Keychain delete failed \(OSStatus -25308\)/);
+  });
+
+  test("osascript output never reaches the error message", () => {
     const value = "SECRET-TOKEN-VALUE";
-    const exe = script("security-echoes", `case "$1" in -i) cat >&2;; esac; exit 0`);
-    let message = "";
-    try {
-      new MacKeychainStore("plus4u-login-test", exe).write(value);
-    } catch (err) {
-      message = String(err.message);
+    for (const body of ["cat >&2; exit 1", "cat; exit 0", "cat > /dev/null; kill -9 $$"]) {
+      const osascript = script(`osascript-${body.length}`, body);
+      let message = "";
+      try {
+        new MacKeychainStore("plus4u-login-test", osascript).write(value);
+      } catch (err) {
+        message = String(err.message);
+      }
+      assert.match(message, /osascript keychain helper/);
+      assert.ok(!message.includes(value));
     }
-    assert.match(message, /Keychain write failed/);
-    assert.ok(!message.includes(value));
-    assert.ok(!message.includes(Buffer.from(value).toString("hex")));
-  });
-
-  test("the keychain value travels as hex on stdin", () => {
-    fs.rmSync(log, { force: true });
-    const exe = script("security-records", `case "$1" in -i) cat >> '${log}';; find-generic-password) printf 'value\\n';; esac`);
-    new MacKeychainStore("plus4u-login-test", exe).write("value");
-    const recorded = fs.readFileSync(log, "utf8");
-    assert.match(recorded, /add-generic-password -U -s plus4u-login-test -a token -X 76616c7565/);
-    assert.doesNotMatch(recorded.split("\n").filter((l) => l.startsWith("ARGS")).join("\n"), /value|76616c7565/);
   });
 
   test("an unsafe keychain service name is refused", () => {

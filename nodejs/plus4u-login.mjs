@@ -27,7 +27,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.1";
 
 // --------------------------------------------------------------------------------------
 // Configuration
@@ -155,13 +155,17 @@ export function jwtClaims(token) {
 
 const STORE_TIMEOUT_MS = 120 * 1000; // leaves time to answer a keyring unlock prompt
 
-function runChild(file, args, input, what) {
+function runChild(file, args, input, what, timeoutMs = STORE_TIMEOUT_MS) {
   const result = spawnSync(file, args, {
-    input, encoding: "utf8", timeout: STORE_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+    input, encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
   });
   // A child that exits early leaves spawnSync with both a status and an EPIPE error: the
   // status (and the child's message) matters more then.
-  if (result.error && result.status === null) throw new Error(`${what} failed: ${errorText(result.error)}`);
+  if (result.error && result.status === null) {
+    const err = new Error(`${what} failed: ${errorText(result.error)}`);
+    err.timedOut = result.error.code === "ETIMEDOUT";
+    throw err;
+  }
   return result;
 }
 
@@ -354,51 +358,117 @@ export class WindowsStore {
 
 const SAFE_SERVICE = /^[A-Za-z0-9._-]+$/;
 
-// "security -i" reads each command line into a 4096-byte buffer: readline stops after 4095
-// characters and the rest would run as the next command. A line (with its newline) of this
-// many bytes or more is therefore refused.
-const SECURITY_LINE_LIMIT = 4095;
+const ERR_SEC_ITEM_NOT_FOUND = -25300;
 
-/** Generic password in the user's default keychain through /usr/bin/security. The value
- *  goes in as hex on the stdin of "security -i", never in argv. */
+/** JavaScript for Automation run by /usr/bin/osascript: one keychain operation on the
+ *  generic password with service argv[1] and account argv[2], through SecItem* in
+ *  Security.framework. argv[0] is "read", "write" or "delete". It prints "status <OSStatus>",
+ *  and for a read that found the item, a space and the data as base64. A write takes the
+ *  value as bytes on stdin and keeps them an NSData: they are never an argument, an
+ *  environment variable or a file, so no length limit applies. The attribute keys are given
+ *  by value ("class", "svce", ...), because the kSec* constants reach JXA as opaque
+ *  references that SecItem* refuses (errSecParam). */
+export const KEYCHAIN_JXA = [
+  "ObjC.import('Foundation'); ObjC.import('Security');",
+  "function run(argv) {",
+  "  var op = argv[0], q = $.NSMutableDictionary.alloc.init, s;",
+  "  q.setObjectForKey($('genp'), $('class'));",
+  "  q.setObjectForKey($(argv[1]), $('svce'));",
+  "  q.setObjectForKey($(argv[2]), $('acct'));",
+  "  if (op === 'read') {",
+  "    q.setObjectForKey($.NSNumber.numberWithBool(true), $('r_Data'));",
+  "    q.setObjectForKey($('m_LimitOne'), $('m_Limit'));",
+  "    var out = Ref();",
+  "    s = $.SecItemCopyMatching(q, out);",
+  "    if (s !== 0) return 'status ' + s;",
+  "    return 'status 0 ' + ObjC.castRefToObject(out[0]).base64EncodedStringWithOptions(0).js;",
+  "  }",
+  "  if (op === 'delete') return 'status ' + $.SecItemDelete(q);",
+  "  if (op !== 'write') return 'unknown operation';",
+  "  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;",
+  "  var change = $.NSMutableDictionary.alloc.init;",
+  "  change.setObjectForKey(data, $('v_Data'));",
+  "  s = $.SecItemUpdate(q, change);",
+  "  if (s === -25300) {",
+  "    var item = $.NSMutableDictionary.dictionaryWithDictionary(q);",
+  "    item.setObjectForKey(data, $('v_Data'));",
+  "    s = $.SecItemAdd(item, null);",
+  // errSecDuplicateItem: another process added it in the meantime.
+  "    if (s === -25299) s = $.SecItemUpdate(q, change);",
+  "  }",
+  "  return 'status ' + s;",
+  "}",
+].join("\n");
+
+/** Generic password in the user's default keychain, stored as the UTF-8 bytes of the value
+ *  as plus4u_login.py stores it. Every operation runs KEYCHAIN_JXA in /usr/bin/osascript,
+ *  so the items the Node tool creates trust that one program and it reads them without a
+ *  prompt. The value is never in argv. */
 export class MacKeychainStore {
-  constructor(service, exe = "/usr/bin/security") {
-    // The name is part of the command line that "security -i" reads.
+  constructor(service, osascript = "/usr/bin/osascript", timeoutMs = STORE_TIMEOUT_MS) {
     if (!SAFE_SERVICE.test(service)) throw new Error(`unsafe keychain service name: ${printable(service)}`);
     this.name = "macOS Keychain";
     this.service = service;
-    this.exe = exe;
+    this.osascript = osascript;
+    this.timeoutMs = timeoutMs;
   }
 
-  #run(args, input = "") {
-    return runChild(this.exe, args, input, `security ${args[0]}`);
+  /** {status, data} of one helper run. The helper's stderr never goes into a message: it
+   *  is not supposed to hold the value, but nothing here depends on that. */
+  #run(op, input = "") {
+    const result = runChild(this.osascript, ["-l", "JavaScript", "-e", KEYCHAIN_JXA, op, this.service, ACCOUNT],
+      input, "osascript keychain helper", this.timeoutMs);
+    if (result.status !== 0) throw new Error(`osascript keychain helper exited with ${result.status ?? result.signal}`);
+    const match = /^status (-?\d+)(?: ([A-Za-z0-9+/]*={0,2}))?\n?$/.exec(result.stdout);
+    if (!match) throw new Error("osascript keychain helper returned unexpected output");
+    return { status: Number(match[1]), data: match[2] };
   }
 
   read() {
-    const result = this.#run(["find-generic-password", "-s", this.service, "-a", ACCOUNT, "-w"]);
-    if (result.status === 44) return null; // errSecItemNotFound
-    if (result.status !== 0) throw new Error(`security find-generic-password failed: ${printable(result.stderr) || "no detail"}`);
-    return result.stdout.replace(/\n$/, "");
+    const { status, data } = this.#run("read");
+    if (status === ERR_SEC_ITEM_NOT_FOUND) return null;
+    if (status !== 0 || data === undefined) throw new Error(`Keychain read failed (OSStatus ${status})`);
+    return Buffer.from(data, "base64").toString("utf8");
   }
 
+  /** Like plus4u_login.py, a write trusts the status of the keychain call and reads
+   *  nothing back: there is no lock on macOS, and a read-back could see the other tool's
+   *  newer token and take it for a failed write. A read would also ask again for an item
+   *  that the other tool wrote last, unless the user chose "Always Allow". */
   write(value) {
-    const hex = Buffer.from(value, "utf8").toString("hex");
-    const line = `add-generic-password -U -s ${this.service} -a ${ACCOUNT} -X ${hex}\n`;
-    // A longer line would be cut and its rest run as another command, and -U could then
-    // overwrite the shared entry with a truncated value.
-    const bytes = Buffer.byteLength(line, "utf8");
-    if (bytes >= SECURITY_LINE_LIMIT) throw new Error(`value too long for security -i (${bytes} bytes)`);
-    this.#run(["-i"], line);
-    // "security -i" does not report a failed command in its exit code: read it back. Its
-    // stderr may echo the command line, so it never goes into a message.
-    if (this.read() !== value) throw new Error("Keychain write failed");
+    let status;
+    try {
+      ({ status } = this.#run("write", value));
+    } catch (err) {
+      if (err.timedOut) {
+        // Most likely an unanswered keychain dialog: a delete would wait just as long.
+        err.message += "; the older entry was not deleted";
+      } else {
+        this.#deleteAfterFailedWrite(err);
+      }
+      throw err;
+    }
+    if (status !== 0) {
+      const err = new Error(`Keychain write failed (OSStatus ${status})`);
+      this.#deleteAfterFailedWrite(err);
+      throw err;
+    }
+  }
+
+  /** An older value must not stay: it may hold the token of another identity. When the
+   *  keychain refuses the delete too (locked, or the dialog denied), the message says so;
+   *  it never holds the value. */
+  #deleteAfterFailedWrite(err) {
+    try {
+      this.delete();
+    } catch (deleteErr) {
+      err.message += `; the older entry could not be deleted (${errorText(deleteErr)})`;
+    }
   }
 
   delete() {
-    const result = this.#run(["delete-generic-password", "-s", this.service, "-a", ACCOUNT]);
-    if (result.status !== 0 && result.status !== 44) {
-      throw new Error(`security delete-generic-password failed: ${printable(result.stderr) || "no detail"}`);
-    }
+    const { status } = this.#run("delete");
+    if (status !== 0 && status !== ERR_SEC_ITEM_NOT_FOUND) throw new Error(`Keychain delete failed (OSStatus ${status})`);
   }
 }
 
@@ -462,8 +532,8 @@ export function usesSecretTool() {
 export function openStore(service = SERVICE) {
   if (process.platform === "win32") return new WindowsStore(service);
   if (process.platform === "darwin") {
-    if (!fs.existsSync("/usr/bin/security")) {
-      eprint("Warning: the OS secret store is not usable (security not found).");
+    if (!fs.existsSync("/usr/bin/osascript")) {
+      eprint("Warning: the OS secret store is not usable (osascript not found).");
       return null;
     }
     return new MacKeychainStore(service);
@@ -505,7 +575,8 @@ export function readCache(store) {
 }
 
 /** Compact JSON with every non-ASCII character escaped, as plus4u_login.py writes it with
- *  json.dumps(..., separators=(",", ":")). The macOS keychain tool prints ASCII as text. */
+ *  json.dumps(..., separators=(",", ":")).
+ *  Both tools then store the same bytes. */
 export function asciiJson(value) {
   return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
