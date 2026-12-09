@@ -4,7 +4,7 @@ All notable changes to `plus4u_login.py`. Versions follow
 [Semantic Versioning](https://semver.org/); the version is in
 `plus4u_login.__version__` and `python -I plus4u_login.py --version`.
 
-## Unreleased
+## 1.2.1 - 2026-12-08
 
 ### Added
 
